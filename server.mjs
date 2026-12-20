@@ -34,9 +34,10 @@ CREATE TABLE IF NOT EXISTS msg_queue(id INTEGER PRIMARY KEY AUTOINCREMENT,psid T
 CREATE TABLE IF NOT EXISTS msg_lock(psid TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fail_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,at TEXT,stage TEXT,provider TEXT,model TEXT,psid TEXT,error TEXT,status INTEGER,latency_ms INTEGER,msg_len INTEGER,extra TEXT);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT,expires_at INTEGER);
-CREATE VIEW IF NOT EXISTS category_district_counts AS
+DROP VIEW IF EXISTS category_district_counts;
+CREATE VIEW category_district_counts AS
 SELECT pc.category_id,pc.district,COUNT(DISTINCT pc.provider_id) AS provider_count,
-CASE WHEN COUNT(DISTINCT pc.provider_id)>=200 THEN 1 ELSE 0 END AS filled
+CASE WHEN COUNT(DISTINCT pc.provider_id)>=50 THEN 1 ELSE 0 END AS filled
 FROM provider_categories pc JOIN providers p ON p.id=pc.provider_id AND p.status='active' AND p.mobile_confirmed=1
 GROUP BY pc.category_id,pc.district;
 `);
@@ -47,7 +48,7 @@ for (const f of ['seed-categories.sql', 'seed-districts.sql']) {
 }
 
 // --- D1-compatible shim: prepare(sql).bind(...).run()/.first()/.all() ---
-function norm(v) { return v === undefined ? null : v; }
+function norm(v) { return v === undefined ? null : (typeof v === 'boolean' ? (v ? 1 : 0) : v); }
 class Stmt {
   constructor(sql) { this.sql = sql; this.args = []; }
   bind(...args) { this.args = args.map(norm); return this; }
@@ -93,11 +94,12 @@ const ctx = { waitUntil(p) { Promise.resolve(p).catch(e => console.log('waitUnti
 
 const server = http.createServer(async (req, res) => {
   const started = Date.now();
-  console.log('REQ', new Date().toISOString(), req.method, req.url);
-  res.on('finish', () => console.log('RES', new Date().toISOString(), req.method, req.url, res.statusCode, (Date.now()-started)+'ms'));
+  const safeUrl = String(req.url || '').replace(/([?&](?:hub\.verify_token|access_token|token)=)[^&]*/gi, '$1<redacted>');
+  console.log('REQ', new Date().toISOString(), req.method, safeUrl);
+  res.on('finish', () => console.log('RES', new Date().toISOString(), req.method, safeUrl, res.statusCode, (Date.now()-started)+'ms'));
   try {
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
+    const chunks = []; let size = 0;
+    for await (const c of req) { size += c.length; if (size > 1024 * 1024) { res.writeHead(413, { 'Content-Type': 'text/plain' }); res.end('Payload too large'); return; } chunks.push(c); }
     const body = Buffer.concat(chunks);
     const url = 'http://' + (req.headers.host || 'localhost') + req.url;
     const request = new Request(url, {
@@ -120,6 +122,13 @@ const PORT = process.env.PORT || 8080;
 server.listen(PORT, '0.0.0.0', () => console.log('kacher-seba listening on 0.0.0.0:' + PORT + ' data=' + DATA_DIR));
 
 // Scheduled work every 5 minutes: escalate stale, call follow-up, drain stuck queue
-setInterval(() => {
-  try { worker.scheduled({}, env, ctx); } catch (e) { console.log('scheduled fail', e && e.message); }
+let scheduledRunning = false;
+setInterval(async () => {
+  if (scheduledRunning) { console.log('scheduled skip: previous run still running'); return; }
+  scheduledRunning = true;
+  try {
+    db.prepare('DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at < ?').run(Date.now());
+    await worker.scheduled({}, env, { waitUntil: (p) => Promise.resolve(p) });
+  } catch (e) { console.log('scheduled fail', e && e.message); }
+  finally { scheduledRunning = false; }
 }, 5 * 60 * 1000);

@@ -9,23 +9,75 @@ function timingSafeEqual(a, b) {
   for (let i = 0; i < a.length; i++) out |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return out === 0;
 }
+// --- Facebook API budget saving (2026-12-20, batched for next deploy) ---
+// Messenger budget is 200 x engaged users / rolling 24h, and every
+// mark_seen / typing_on / typing_off / message send counts. A 20-message
+// burst used to cost 40 sender-action calls before the AI even ran
+// (enqueueText + handleTextAI both fired mark_seen + typing_on per message),
+// plus a typing refresh every 8s and a typing_off after the reply.
+// Now: sender actions are de-duplicated per user, typing refreshes every
+// 15s (indicator lasts ~20s), typing_off is skipped when a message was
+// just sent (sending clears it), every Graph call is logged with Meta's
+// rate-limit usage headers, and sender actions pause for 15 minutes after
+// a restriction/rate-limit error instead of hammering the budget.
+const lastSenderActionAt = new Map(); // psid:action -> ms
+const lastMessageSentAt = new Map();  // psid -> ms of last successful send
+let senderActionCooldownUntil = 0;
+function logFbCall(kind, res, started) {
+  const usage = res.headers.get('x-app-usage') || res.headers.get('x-business-use-case-usage') || '';
+  console.log('FBAPI', new Date().toISOString(), kind, res.status, (Date.now() - started) + 'ms', usage ? 'usage=' + usage : '');
+}
+async function noteFbError(kind, res) {
+  const body = await res.text().catch(() => '');
+  console.log(kind + ' error', res.status, body.slice(0, 500));
+  let code = 0;
+  try { code = JSON.parse(body)?.error?.code || 0; } catch {}
+  // 10 = permission/restriction, 32/613/80001 = rate limit: stop spending
+  // budget on sender actions for a while; real message sends still try once.
+  if ([10, 32, 190, 613, 80001].includes(code)) senderActionCooldownUntil = Date.now() + 15 * 60 * 1000;
+  return code;
+}
 async function send(env, psid, text) {
-  const res = await fetch(GRAPH + '/me/messages', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN },
-    body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message: { text } }),
-  });
-  if (!res.ok) console.log('Send error', res.status, await res.text());
-  return res;
+  // Messenger text limit is 2000 chars; chunk long AI replies.
+  const chunks = [];
+  let rest = String(text || '');
+  while (rest.length > 1900) { let cut = rest.lastIndexOf('\n', 1900); if (cut < 500) cut = 1900; chunks.push(rest.slice(0, cut)); rest = rest.slice(cut).trimStart(); }
+  if (rest) chunks.push(rest);
+  let last = { ok: false, status: 0 };
+  for (const chunk of chunks) {
+    const started = Date.now();
+    try {
+      const res = await fetch(GRAPH + '/me/messages', {
+        method: 'POST', signal: AbortSignal.timeout(15000),
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN },
+        body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message: { text: chunk } }),
+      });
+      logFbCall('message', res, started);
+      if (res.ok) lastMessageSentAt.set(psid, Date.now());
+      else await noteFbError('Send', res);
+      last = res;
+      if (!res.ok) break;
+    } catch (e) { console.log('Send fail', e.name + ': ' + e.message); last = { ok: false, status: 0 }; break; }
+  }
+  return last;
 }
 async function senderAction(env, psid, action) {
+  const now = Date.now();
+  if (now < senderActionCooldownUntil) { console.log('FBAPI skip', action, 'cooldown'); return; }
+  const key = psid + ':' + action;
+  // De-dupe bursts: same action for same user within 12s is one API call.
+  if (action !== 'typing_off' && now - (lastSenderActionAt.get(key) || 0) < 12000) return;
+  lastSenderActionAt.set(key, now);
+  if (lastSenderActionAt.size > 5000) for (const [k, v] of lastSenderActionAt) if (now - v > 60000) lastSenderActionAt.delete(k);
   try {
+    const started = Date.now();
     const res = await fetch(GRAPH + '/me/messages', {
-      method: 'POST',
+      method: 'POST', signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN },
       body: JSON.stringify({ recipient: { id: psid }, sender_action: action }),
     });
-    if (!res.ok) console.log('sender_action error', action, res.status);
+    logFbCall(action, res, started);
+    if (!res.ok) await noteFbError('sender_action ' + action, res);
   } catch (e) { console.log('sender_action fail', action, e.message); }
 }
 async function getState(env, psid) {
@@ -40,12 +92,13 @@ async function clearState(env, psid) {
   if (env.STATE) await env.STATE.delete('conv:' + psid);
 }
 
+let failLogTableReady=false;
 async function failLog(env,stage,detail){
   const row={at:new Date().toISOString(),stage,...detail};
   console.log('FAILLOG '+JSON.stringify(row));
   if(!env.DB) return;
   try{
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS fail_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,at TEXT,stage TEXT,provider TEXT,model TEXT,psid TEXT,error TEXT,status INTEGER,latency_ms INTEGER,msg_len INTEGER,extra TEXT)').run();
+    if(!failLogTableReady){ await env.DB.prepare('CREATE TABLE IF NOT EXISTS fail_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,at TEXT,stage TEXT,provider TEXT,model TEXT,psid TEXT,error TEXT,status INTEGER,latency_ms INTEGER,msg_len INTEGER,extra TEXT)').run(); failLogTableReady=true; }
     await env.DB.prepare('INSERT INTO fail_logs(at,stage,provider,model,psid,error,status,latency_ms,msg_len,extra) VALUES (?,?,?,?,?,?,?,?,?,?)')
       .bind(row.at,stage,detail.provider||null,detail.model||null,detail.psid||null,String(detail.error||'').slice(0,500),detail.status||null,detail.latency_ms||null,detail.msg_len||null,JSON.stringify(detail.extra||{}).slice(0,1000)).run();
   }catch(e){console.log('failLog insert fail',e.message);}
@@ -58,26 +111,27 @@ async function callAI(env, messages) {
   ];
   for (const p of providers) {
     if (!p.key) continue;
+    const msgs = messages.map(m => ({ ...m })); const aiStarted = Date.now();
     try {
       const res = await fetch(p.url, {
         method: 'POST',
         signal: AbortSignal.timeout(30000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
-        body: JSON.stringify({ model: p.model, messages, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
+        body: JSON.stringify({ model: p.model, messages: msgs, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
       });
-      if (!res.ok) { await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:'http_error'}); continue; }
+      if (!res.ok) { await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:'http_error',latency_ms:Date.now()-aiStarted}); continue; }
       const j = await res.json();
       const msg=j.choices?.[0]?.message;
-      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=''; try{q=JSON.parse(tc.function.arguments).query||''}catch{} const web=await webSearch(q); messages.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
+      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=''; try{q=JSON.parse(tc.function.arguments).query||''}catch{} const web=await webSearch(q); msgs.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages:msgs})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
       const out = msg?.content?.trim();
       if (out) return out;
       await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
-    } catch (e) { await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message}); }
+    } catch (e) { await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); }
   }
   return null;
 }
 function stripMarkdown(s){return String(s||'').replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 $2').replace(/```[\s\S]*?```/g,m=>m.replace(/```\w*/g,'')).replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1').replace(/^#{1,6}\s+/gm,'').replace(/[*#`|]/g,'');}
-async function webSearch(q){try{const r=await fetch('https://api.duckduckgo.com/?q='+encodeURIComponent(q)+'&format=json&no_html=1&skip_disambig=1');const j=await r.json();return [j.AbstractText,...(j.RelatedTopics||[]).slice(0,3).map(x=>x.Text)].filter(Boolean).join(' | ').slice(0,1200)}catch(e){return ''}}
+async function webSearch(q){try{const r=await fetch('https://api.duckduckgo.com/?q='+encodeURIComponent(q)+'&format=json&no_html=1&skip_disambig=1',{signal:AbortSignal.timeout(8000)});const j=await r.json();return [j.AbstractText,...(j.RelatedTopics||[]).slice(0,3).map(x=>x.Text)].filter(Boolean).join(' | ').slice(0,1200)}catch(e){return ''}}
 async function aiReply(env, psid, text, state) {
     let acceptedInfo='';
   try{ if(env.DB){ const a=await env.DB.prepare("SELECT p.name,p.address,p.area,p.upazila,p.district,p.experience FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE c.psid=? AND r.status='accepted' ORDER BY mt.mobile_released_at DESC LIMIT 1").bind(psid).first(); if(a) acceptedInfo='গৃহীত প্রোভাইডারের তথ্য (শুধু প্রযোজ্য হলে ব্যবহার করো): নাম '+a.name+', ঠিকানা '+[a.address,a.area,a.upazila,a.district].filter(Boolean).join(', ')+(a.experience?', অভিজ্ঞতা '+a.experience:''); } }catch{}
@@ -90,29 +144,7 @@ async function aiReply(env, psid, text, state) {
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
   ];
-  const providers = [
-    { name: 'SubQ', url: 'https://api.subq.ai/v1/chat/completions', key: env.SUBQ_API_KEY, model: 'subq-savant-latest', headers: {} },
-    { name: 'Enrai', url: 'https://enrai.web.id/v1/chat/completions', key: env.ENRAI_API_KEY, model: 'GLM 5.2', headers: { 'User-Agent': 'Mozilla/5.0' } },
-  ];
-  for (const p of providers) {
-    if (!p.key) continue;
-    try {
-      const res = await fetch(p.url, {
-        method: 'POST',
-        signal: AbortSignal.timeout(30000),
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
-        body: JSON.stringify({ model: p.model, messages, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
-      });
-      if (!res.ok) { await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:'http_error'}); continue; }
-      const j = await res.json();
-      const msg=j.choices?.[0]?.message;
-      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=text; try{q=JSON.parse(tc.function.arguments).query||text}catch{} const web=await webSearch(q); messages.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
-      const out = msg?.content?.trim();
-      if (out) return out;
-      await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
-    } catch (e) { await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message}); }
-  }
-  return null;
+  return callAI(env, messages);
 }
 const PRIVACY = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>কাছের সেবা — Privacy Policy</title></head><body><h1>Privacy Policy</h1><p>কাছের সেবা (Kacher Seba) is a local service-matching service in Bangladesh. When you message our Facebook Page, we collect the information you choose to share with us in Messenger, such as your name, mobile number, district, area, address, and the service you provide or need. We use this information only to register you as a service provider or customer, to match customers with nearby providers, and to contact you about relevant work or service updates. We do not sell your personal information. We share a provider's details with a customer only as needed to arrange a service, and we share a customer's job details with a provider only as needed for that job. We keep your information while your registration is active. You can ask us to correct or delete your information at any time by messaging our Facebook Page. For privacy questions, contact us through our Facebook Page: https://www.facebook.com/kacherseba</p></body></html>`;
 const DELETION = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>কাছের সেবা — Data Deletion</title></head><body><h1>Data Deletion Instructions</h1><p>To delete your information from কাছের সেবা, message our Facebook Page in Messenger and write "আমার তথ্য মুছে দিন" (delete my information), with the mobile number you registered with. We will delete your provider/customer record and confirm in Messenger. You may also ask us to correct your information or stop job notifications the same way.</p></body></html>`;
@@ -258,13 +290,11 @@ async function handleProviderAccept(env, psid, text) {
     if(m.customer_psid) await send(env,m.customer_psid, notified?'আপডেট: আমরা পরের কাছের প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।':'আপডেট: এখনো কোনো প্রোভাইডার নিশ্চিত করেননি, আমরা চেষ্টা চালিয়ে যাচ্ছি, সাড়া পেলেই আপনাকে জানাবো।');
     return true;
   }
-  const cell = await env.DB.prepare(
-    'SELECT provider_count, filled FROM category_district_counts WHERE category_id=? AND district=?'
-  ).bind(m.category_id, m.district).first();
   // Ira: free until he says collect payment.
   const now = new Date().toISOString();
+  const accUpd = await env.DB.prepare("UPDATE requests SET status='accepted', updated_at=? WHERE id=? AND status IN ('open','informed')").bind(now, m.request_id).run();
+  if (!accUpd.meta || accUpd.meta.changes === 0) { await send(env, psid, 'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানাবো।'); return true; }
   await env.DB.prepare("UPDATE matches SET provider_response='interested', mobile_released_at=? WHERE id=?").bind(now, m.match_id).run();
-  await env.DB.prepare("UPDATE requests SET status='accepted', updated_at=? WHERE id=?").bind(now, m.request_id).run();
   const addr = [m.address, m.area, m.upazila, m.district].filter(Boolean).join(', ');
   await send(env, psid, 'ধন্যবাদ। কাস্টমারের তথ্য:\nনাম: ' + m.customer_name + '\nমোবাইল: ' + m.customer_mobile + '\nঠিকানা: ' + addr + '\nঅনুগ্রহ করে কাস্টমারকে ফোন করে কাজের সময় ঠিক করে নিন।');
   const paddr=[m.provider_address,m.provider_area,m.provider_upazila,m.provider_district].filter(Boolean).join(', ');
@@ -274,7 +304,11 @@ async function handleProviderAccept(env, psid, text) {
 
 
 // Escalation (Ira 2026-12-18): urgent 5 min, normal 15 min no-response -> inform customer + next providers.
-async function isUrgentAI(env,t){const o=await callAI(env,[{role:'system',content:'Reply only yes or no: is this service request urgent?'},{role:'user',content:String(t||'')} ]);return /yes/i.test(String(o||''));}
+const urgentCache = new Map();
+async function isUrgentAI(env,t){ const key=String(t||'').slice(0,200); if(urgentCache.has(key)) return urgentCache.get(key);
+  let v; if(/জরুরি|urgent|এখনই|আজকেই/i.test(key)) v=true;
+  else { const o=await callAI(env,[{role:'system',content:'Reply only yes or no: is this service request urgent?'},{role:'user',content:key}]); v=/^\s*yes/i.test(String(o||'')); }
+  if(urgentCache.size>500) urgentCache.clear(); urgentCache.set(key,v); return v; }
 
 async function callFollowUp(env){
  if(!env.DB) return 0; await ensureMatches(env);
@@ -332,7 +366,7 @@ async function insertLeadD1(env, lead, parsed) {
   const table = p.role === 'provider' ? 'providers' : 'customers';
   const extra = p.role === 'provider' ? ',service_area,experience,mobile_confirmed,status,note,service_type' : ',note';
   const vals = [lead.psid, p.name, p.mobile, p.address, p.district, p.upazila, p.area, lead.at, lead.at];
-  if (p.role === 'provider') vals.push(p.service_area, p.experience||null, 1, 'active', p.note||null, (p.service_type==='individual'?'own_work':p.service_type)||null); else vals.push(p.note||null); // format-valid = counted (Ira)
+  if (p.role === 'provider') vals.push(p.service_area, p.experience||null, lead.verified?1:0, 'active', p.note||null, (p.service_type==='individual'?'own_work':p.service_type)||null); else vals.push(p.note||null); // format-valid = counted (Ira)
   const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET name=excluded.name,address=COALESCE(excluded.address,address),district=excluded.district,upazila=COALESCE(excluded.upazila,upazila),area=COALESCE(excluded.area,area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,service_area),experience=COALESCE(excluded.experience,experience),note=COALESCE(excluded.note,note),service_type=COALESCE(excluded.service_type,service_type)':',note=COALESCE(excluded.note,note)'}`).bind(...vals).run();
   let rowId = r.meta && r.meta.last_row_id;
   if (!rowId || (r.meta && r.meta.changes === 0)) {
@@ -374,9 +408,11 @@ async function sha256(t){const b=await crypto.subtle.digest('SHA-256',new TextEn
 async function sendOtpSms(env,mobile,code){
   if(!env.SMS_API_KEY) return false;
   const body=new URLSearchParams({api_key:env.SMS_API_KEY,senderid:env.SMS_SENDER_ID||'8809617613506',number:normMobile(mobile),message:'আপনার কাছের সেবা-র যাচাই কোড: '+code+'\nমেয়াদ: ২ মিনিট',type:'unicode'});
-  try{const r=await fetch('http://bulksmsbd.net/api/smsapi',{method:'POST',body});const j=await r.json();return j.response_code===202;}catch(e){return false;}
+  try{const r=await fetch('https://bulksmsbd.net/api/smsapi',{method:'POST',body,signal:AbortSignal.timeout(15000)});const j=await r.json();const ok=Number(j.response_code)===202;if(!ok)await failLog(env,'sms_otp',{status:Number(j.response_code)||r.status,error:'sms_rejected'});return ok;}catch(e){await failLog(env,'sms_otp',{error:e.name+': '+e.message});return false;}
 }
-async function handleOtpReply(env,psid,text){
+function bnDigits(t){return String(t||'').replace(/[০-৯]/g,d=>'০১২৩৪৫৬৭৮৯'.indexOf(d));}
+async function handleOtpReply(env,psid,textRaw){
+  const text=bnDigits(textRaw).replace(/[\s-]/g,'');
   if(!env.STATE||!/^\d{6}$/.test(text)) return false;
   let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
   if(!p) return false;
@@ -384,6 +420,7 @@ async function handleOtpReply(env,psid,text){
   if(await sha256(text+psid)!==p.hash){p.attempts=(p.attempts||0)+1;if(p.attempts>=5){await env.STATE.delete('otp:'+psid);await send(env,psid,'অনেকবার ভুল কোড দেওয়া হয়েছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান।');}else{await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:120});await send(env,psid,'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এ পাওয়া ৬ সংখ্যার কোডটি আবার পাঠান।');}return true;}
   await env.STATE.delete('otp:'+psid);
   await env.STATE.put('verified:'+psid+':'+normMobile(p.mobile),String(Date.now()),{expirationTtl:60*60*24*365});
+  if(p.lead)p.lead.verified=true;
   let res=null; try{res=await insertLeadD1(env,p.lead,p.parsed);}catch(e){console.log('otp insert fail',e.message);}
   await send(env,psid,'ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। আপনার তথ্য সংরক্ষণ করা হয়েছে।');
   if(res&&p.lead.role==='customer'&&res.status==='imported'&&!res.duplicate_request){await send(env,psid,res.notified>0?'আপনার এলাকার সেবাদাতাকে জানানো হয়েছে। তিনি কাজটি করতে রাজি হলে আমরা আপনাকে জানাবো।':'এখনো কোনো সেবাদাতা নিশ্চিত করেননি; উপযুক্ত সেবাদাতা পাওয়া গেলে আমরা আপনাকে জানাবো।');}
@@ -407,7 +444,7 @@ async function handleOtpResend(env,psid,text){
 
 
 async function handleCancelRequest(env,psid,text){
-  if(!env.DB||!/বাতিল|cancel/i.test(text)) return false;
+  if(!env.DB||text.length>40||!/^(বাতিল|cancel|কাজ বাতিল|অনুরোধ বাতিল|বাতিল করুন|বাতিল করো|বাতিল করেন)[।.! ]*$/i.test(text.trim())) return false;
   const cust=await env.DB.prepare('SELECT id FROM customers WHERE psid=?').bind(psid).first();
   if(!cust) return false;
   const r=await env.DB.prepare("UPDATE requests SET status='cancelled' WHERE customer_id=? AND status IN ('open','informed')").bind(cust.id).run();
@@ -421,7 +458,8 @@ async function handleTextAI(env, psid, textRaw) {
   await senderAction(env, psid, 'mark_seen');
   await senderAction(env, psid, 'typing_on');
   // Ira: typing indicator must not stop before AI reply — refresh it until reply sent.
-  const typingTimer = setInterval(() => { senderAction(env, psid, 'typing_on').catch(() => {}); }, 8000);
+  const typingTimer = setInterval(() => { senderAction(env, psid, 'typing_on').catch(() => {}); }, 15000);
+  const handlerStartedAt = Date.now();
   let replySent = false;
   try {
     if (await handleOtpReply(env, psid, text)) return;
@@ -469,7 +507,7 @@ async function handleTextAI(env, psid, textRaw) {
     await send(env, psid, reply); replySent = true;
     // Completed lead: single full-info message OR info spread across messages.
     const userConvo = history.filter(h => h.role === 'user').map(h => h.content || '').join('\n');
-    const m = userConvo.replace(/[\s-]/g, '').match(/(\+?880|0)1[3-9]\d{8}/);
+    const m = bnDigits(userConvo).replace(/[\s-]/g, '').match(/(\+?880|0)1[3-9]\d{8}/);
     if (!m) return;
     const lower = userConvo.toLowerCase();
     const provIdx = Math.max(...['সেবা দেবো','সেবা দেব','সেবা দিব','সেবা দিতে চাই','কাজ চাই','কাজ খুঁজছি','সার্ভিস দেবো','সার্ভিস দেব','seba dibo','seba debo','service dibo','kaj chai','kaj khujchi','dite chai'].map(s => lower.lastIndexOf(s)));
@@ -492,6 +530,8 @@ async function handleTextAI(env, psid, textRaw) {
     const verifiedAt = env.STATE ? Number(await env.STATE.get('verified:'+psid+':'+normMobile(m[0]))||0) : 0;
     const verified = verifiedAt && (leadRole!=='customer' || Date.now()-verifiedAt < 7*24*60*60*1000);
     if (!verified && env.SMS_API_KEY) {
+      let pendingOtp=null; try{pendingOtp=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
+      if (pendingOtp && normMobile(pendingOtp.mobile)===normMobile(m[0]) && Date.now()<pendingOtp.exp) return;
       const code = String(Math.floor(100000+Math.random()*900000));
       const pending = {mobile:m[0],hash:await sha256(code+psid),exp:Date.now()+2*60*1000,attempts:0,resends:0,lastSent:Date.now(),lead,parsed:parsedNow};
       if (env.STATE) await env.STATE.put('otp:'+psid,JSON.stringify(pending),{expirationTtl:120});
@@ -499,6 +539,7 @@ async function handleTextAI(env, psid, textRaw) {
       await send(env,psid,sent?'আপনার মোবাইল নম্বরে ৬ সংখ্যার যাচাই কোড SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।':'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
       return;
     }
+    lead.verified = !!verified;
     let leadResult = null;
     try { leadResult = await insertLeadD1(env, lead, parsedNow); } catch (e) { await failLog(env,'d1_insert',{psid,error:e.message}); }
     if (leadResult && leadRole === 'customer' && leadResult.status === 'imported' && !leadResult.duplicate_request) {
@@ -507,7 +548,9 @@ async function handleTextAI(env, psid, textRaw) {
         : 'আপনার তথ্য সংরক্ষণ করা হয়েছে। এখনো কোনো সেবাদাতা নিশ্চিত করেননি; উপযুক্ত সেবাদাতা পাওয়া গেলে বা কেউ রাজি হলে আমরা আপনাকে জানাবো।');
     }
   } catch (e) { await failLog(env,'handle_text_ai',{psid,error:e.message,msg_len:text.length}); if (!replySent) { try { await send(env, psid, 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন, আমরা সাহায্য করবো।'); } catch {} } }
-  finally { clearInterval(typingTimer); await senderAction(env, psid, 'typing_off'); }
+  // Sending a message already clears the typing indicator; only spend a
+  // typing_off call when this handler sent nothing (error paths).
+  finally { clearInterval(typingTimer); if ((lastMessageSentAt.get(psid) || 0) < handlerStartedAt) await senderAction(env, psid, 'typing_off'); }
 }
 
 // --- Per-user message queue (prepared 2026-12-19, not yet deployed) ---
@@ -548,6 +591,7 @@ async function processQueue(env, psid) {
     env.DB.prepare('UPDATE msg_lock SET expires_at=? WHERE psid=? AND owner=?')
       .bind(Date.now() + QUEUE_LOCK_MS, psid, owner).run().catch(() => {});
   }, 20000);
+  let batchFailed = false;
   try {
     // Recover rows a crashed processor left mid-batch.
     await env.DB.prepare("UPDATE msg_queue SET status='pending' WHERE psid=? AND status='processing'").bind(psid).run();
@@ -567,7 +611,7 @@ async function processQueue(env, psid) {
       } catch (e) {
         await failLog(env,'queue_batch',{psid,error:e.message,msg_len:rows.map(r=>r.text).join(' ').length});
         await env.DB.prepare(`UPDATE msg_queue SET status='pending' WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
-        break; // do not spin on a failing batch; next message/schedule retries
+        batchFailed = true; break; // do not spin on a failing batch; next message/schedule retries
       }
     }
   } finally {
@@ -576,7 +620,7 @@ async function processQueue(env, psid) {
   }
   // Race guard: a message may have landed between last check and lock release.
   const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM msg_queue WHERE psid=? AND status='pending'").bind(psid).first();
-  if (left && left.n > 0) await processQueue(env, psid);
+  if (!batchFailed && left && left.n > 0) await processQueue(env, psid);
 }
 
 async function enqueueText(env, psid, text, mid) {
@@ -665,7 +709,7 @@ footer{text-align:center;margin-top:26px;font-size:15px}footer a{color:#0f766e;f
 </body>
 </html>`;
 export default {
-  async scheduled(event, env, ctx) { ctx.waitUntil(Promise.all([escalateStale(env),callFollowUp(env),drainQueue(env)])); },
+  async scheduled(event, env, ctx) { return ctx.waitUntil((async()=>{ await escalateStale(env); await callFollowUp(env); await drainQueue(env); })()); },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === '/health') return Response.json({ ok: true, service: 'kacher-seba-messenger' });
@@ -748,6 +792,7 @@ export default {
     if (req.method === 'POST') {
       const raw = await req.text();
       const sig = req.headers.get('x-hub-signature-256') || '';
+      if (!env.APP_SECRET) console.log('WARN APP_SECRET missing: webhook signature not verified');
       if (env.APP_SECRET) {
         const expected = 'sha256=' + await hmacHex(env.APP_SECRET, raw);
         if (!timingSafeEqual(sig, expected)) return new Response('Bad signature', { status: 403 });
