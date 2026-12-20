@@ -367,7 +367,7 @@ async function insertLeadD1(env, lead, parsed) {
   const extra = p.role === 'provider' ? ',service_area,experience,mobile_confirmed,status,note,service_type' : ',note';
   const vals = [lead.psid, p.name, p.mobile, p.address, p.district, p.upazila, p.area, lead.at, lead.at];
   if (p.role === 'provider') vals.push(p.service_area, p.experience||null, lead.verified?1:0, 'active', p.note||null, (p.service_type==='individual'?'own_work':p.service_type)||null); else vals.push(p.note||null); // format-valid = counted (Ira)
-  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET name=excluded.name,address=COALESCE(excluded.address,address),district=excluded.district,upazila=COALESCE(excluded.upazila,upazila),area=COALESCE(excluded.area,area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,service_area),experience=COALESCE(excluded.experience,experience),note=COALESCE(excluded.note,note),service_type=COALESCE(excluded.service_type,service_type)':',note=COALESCE(excluded.note,note)'}`).bind(...vals).run();
+  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET name=excluded.name,address=COALESCE(excluded.address,${table}.address),district=excluded.district,upazila=COALESCE(excluded.upazila,${table}.upazila),area=COALESCE(excluded.area,${table}.area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,${table}.service_area),experience=COALESCE(excluded.experience,${table}.experience),note=COALESCE(excluded.note,${table}.note),service_type=COALESCE(excluded.service_type,${table}.service_type)':',note=COALESCE(excluded.note,${table}.note)'}`).bind(...vals).run();
   let rowId = r.meta && r.meta.last_row_id;
   if (!rowId || (r.meta && r.meta.changes === 0)) {
     const ex = await env.DB.prepare(`SELECT id FROM ${table} WHERE mobile=?`).bind(p.mobile).first();
@@ -404,7 +404,10 @@ export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderA
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
 function normMobile(m){let d=String(m||'').replace(/\D/g,''); if(d.startsWith('880'))return d; if(d.startsWith('0'))return '88'+d; return d;}
-async function sha256(t){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
+// OTP hash: HMAC-SHA256 keyed with a server secret (APP_SECRET, else
+// SYNC_TOKEN); code/hash never logged. Legacy sha256 pending codes (2-min
+// expiry) simply fail once after deploy and the user re-requests.
+async function otpHash(env,code,psid){return hmacHex(env.APP_SECRET||env.SYNC_TOKEN||'kacher-seba-otp','otp:'+psid+':'+code);}
 async function sendOtpSms(env,mobile,code){
   if(!env.SMS_API_KEY) return false;
   const body=new URLSearchParams({api_key:env.SMS_API_KEY,senderid:env.SMS_SENDER_ID||'8809617613506',number:normMobile(mobile),message:'আপনার কাছের সেবা-র যাচাই কোড: '+code+'\nমেয়াদ: ২ মিনিট',type:'unicode'});
@@ -417,7 +420,7 @@ async function handleOtpReply(env,psid,textRaw){
   let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
   if(!p) return false;
   if(Date.now()>p.exp){await env.STATE.delete('otp:'+psid);await send(env,psid,'কোডের মেয়াদ শেষ হয়ে গেছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান, নতুন কোড পাঠানো হবে।');return true;}
-  if(await sha256(text+psid)!==p.hash){p.attempts=(p.attempts||0)+1;if(p.attempts>=5){await env.STATE.delete('otp:'+psid);await send(env,psid,'অনেকবার ভুল কোড দেওয়া হয়েছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান।');}else{await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:120});await send(env,psid,'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এ পাওয়া ৬ সংখ্যার কোডটি আবার পাঠান।');}return true;}
+  if(!timingSafeEqual(await otpHash(env,text,psid),String(p.hash||''))){p.attempts=(p.attempts||0)+1;if(p.attempts>=5){await env.STATE.delete('otp:'+psid);await send(env,psid,'অনেকবার ভুল কোড দেওয়া হয়েছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান।');}else{await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:120});await send(env,psid,'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এ পাওয়া ৬ সংখ্যার কোডটি আবার পাঠান।');}return true;}
   await env.STATE.delete('otp:'+psid);
   await env.STATE.put('verified:'+psid+':'+normMobile(p.mobile),String(Date.now()),{expirationTtl:60*60*24*365});
   if(p.lead)p.lead.verified=true;
@@ -435,7 +438,7 @@ async function handleOtpResend(env,psid,text){
   if((p.resends||0)>=3){await send(env,psid,'অনেকবার কোড পাঠানো হয়েছে। অনুগ্রহ করে মোবাইল নম্বরটি ঠিক আছে কিনা যাচাই করে আবার পাঠান।');return true;}
   if(Date.now()-(p.lastSent||0)<60000){await send(env,psid,'অনুগ্রহ করে একটু অপেক্ষা করুন, SMS আসতে কিছুটা সময় লাগতে পারে। এক মিনিট পরও না এলে আবার জানান।');return true;}
   const code=String(Math.floor(100000+Math.random()*900000));
-  p.hash=await sha256(code+psid);p.exp=Date.now()+2*60*1000;p.attempts=0;p.resends=(p.resends||0)+1;p.lastSent=Date.now();
+  p.hash=await otpHash(env,code,psid);p.exp=Date.now()+2*60*1000;p.attempts=0;p.resends=(p.resends||0)+1;p.lastSent=Date.now();
   await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:120});
   const sent=await sendOtpSms(env,p.mobile,code);
   await send(env,psid,sent?'নতুন যাচাই কোড আবার SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।':'দুঃখিত, এই মুহূর্তে কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
@@ -533,7 +536,7 @@ async function handleTextAI(env, psid, textRaw) {
       let pendingOtp=null; try{pendingOtp=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
       if (pendingOtp && normMobile(pendingOtp.mobile)===normMobile(m[0]) && Date.now()<pendingOtp.exp) return;
       const code = String(Math.floor(100000+Math.random()*900000));
-      const pending = {mobile:m[0],hash:await sha256(code+psid),exp:Date.now()+2*60*1000,attempts:0,resends:0,lastSent:Date.now(),lead,parsed:parsedNow};
+      const pending = {mobile:m[0],hash:await otpHash(env,code,psid),exp:Date.now()+2*60*1000,attempts:0,resends:0,lastSent:Date.now(),lead,parsed:parsedNow};
       if (env.STATE) await env.STATE.put('otp:'+psid,JSON.stringify(pending),{expirationTtl:120});
       const sent = await sendOtpSms(env,m[0],code);
       await send(env,psid,sent?'আপনার মোবাইল নম্বরে ৬ সংখ্যার যাচাই কোড SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।':'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
@@ -713,6 +716,13 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === '/health') return Response.json({ ok: true, service: 'kacher-seba-messenger' });
+    if (url.pathname === '/admin/cleanup-otp' && req.method === 'POST') {
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      const r = await env.DB.prepare("DELETE FROM kv WHERE key LIKE 'otp:%' AND (expires_at IS NULL OR expires_at < ?)").bind(Date.now()).run();
+      console.log('cleanup-otp deleted', r?.meta?.changes ?? r?.changes ?? 0);
+      return Response.json({ ok: true, deleted: r?.meta?.changes ?? r?.changes ?? 0 });
+    }
     if (url.pathname === '/admin/counts' && req.method === 'GET') {
       const auth = req.headers.get('authorization') || '';
       if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
@@ -734,20 +744,31 @@ export default {
       let body; try { body = await req.json(); } catch { return Response.json({ ok: false, error: 'Bad JSON' }, { status: 400 }); }
       const sql = body && typeof body.sql === 'string' ? body.sql.trim() : '';
       if (!sql) return Response.json({ ok: false, error: 'sql required' }, { status: 400 });
-      try {
-        if (/\b(BEGIN|COMMIT|ROLLBACK)\b/i.test(sql)) { env.DB.exec(sql); }
-        else {
-          env.DB.exec('BEGIN');
-          try { env.DB.exec(sql); env.DB.exec('COMMIT'); }
-          catch (e) { try { env.DB.exec('ROLLBACK'); } catch {} throw e; }
-        }
-      } catch (e) { return Response.json({ ok: false, error: String(e && e.message || e) }, { status: 400 }); }
+      try { await env.DB.exec(sql); }
+      catch (e) { return Response.json({ ok: false, error: String(e && e.message || e) }, { status: 400 }); }
       const one = async (q) => { const r = await env.DB.prepare(q).first(); return r ? Object.values(r)[0] : 0; };
       const counts = {};
       for (const t of ['providers','customers','requests','provider_categories','lead_staging','matches','categories','districts','fail_logs','msg_queue']) {
         try { counts[t] = await one('SELECT COUNT(*) FROM ' + t); } catch { counts[t] = null; }
       }
       return Response.json({ ok: true, counts });
+    }
+    if (url.pathname === '/admin/export-sql' && req.method === 'GET') {
+      // Periodic backup export (free managed DB has no backups). SYNC_TOKEN only.
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      if (!env.DB) return Response.json({ ok: false, error: 'DB binding missing' }, { status: 500 });
+      const lit = v => v === null || v === undefined ? 'NULL'
+        : typeof v === 'number' ? String(v) : "'" + String(v).replace(/'/g, "''") + "'";
+      const lines = ['-- kacher-seba export ' + new Date().toISOString()];
+      for (const t of ['categories','districts','providers','customers','requests','provider_categories','matches','lead_staging']) {
+        const rows = (await env.DB.prepare('SELECT * FROM ' + t).all()).results || [];
+        for (const r of rows) {
+          const cols = Object.keys(r);
+          lines.push(`INSERT INTO ${t}(${cols.join(',')}) VALUES (${cols.map(c => lit(r[c])).join(',')}) ON CONFLICT DO NOTHING;`);
+        }
+      }
+      return new Response(lines.join('\n'), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }
     if (url.pathname === '/admin/diag' && req.method === 'GET') {
       const auth = req.headers.get('authorization') || '';
