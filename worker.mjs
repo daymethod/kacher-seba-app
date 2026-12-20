@@ -61,14 +61,14 @@ async function callAI(env, messages) {
     try {
       const res = await fetch(p.url, {
         method: 'POST',
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(30000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
         body: JSON.stringify({ model: p.model, messages, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
       });
       if (!res.ok) { await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:'http_error'}); continue; }
       const j = await res.json();
       const msg=j.choices?.[0]?.message;
-      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=text; try{q=JSON.parse(tc.function.arguments).query||text}catch{} const web=await webSearch(q); messages.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(8000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
+      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=text; try{q=JSON.parse(tc.function.arguments).query||text}catch{} const web=await webSearch(q); messages.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
       const out = msg?.content?.trim();
       if (out) return out;
       await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
@@ -99,14 +99,14 @@ async function aiReply(env, psid, text, state) {
     try {
       const res = await fetch(p.url, {
         method: 'POST',
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(30000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
         body: JSON.stringify({ model: p.model, messages, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
       });
       if (!res.ok) { await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:'http_error'}); continue; }
       const j = await res.json();
       const msg=j.choices?.[0]?.message;
-      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=text; try{q=JSON.parse(tc.function.arguments).query||text}catch{} const web=await webSearch(q); messages.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(8000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
+      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=text; try{q=JSON.parse(tc.function.arguments).query||text}catch{} const web=await webSearch(q); messages.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
       const out = msg?.content?.trim();
       if (out) return out;
       await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
