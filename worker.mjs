@@ -683,6 +683,28 @@ export default {
         category_district_counts: cells.results || [] });
     }
 
+    if (url.pathname === '/admin/import-sql' && req.method === 'POST') {
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      if (!env.DB || typeof env.DB.exec !== 'function') return Response.json({ ok: false, error: 'DB exec unavailable' }, { status: 500 });
+      let body; try { body = await req.json(); } catch { return Response.json({ ok: false, error: 'Bad JSON' }, { status: 400 }); }
+      const sql = body && typeof body.sql === 'string' ? body.sql.trim() : '';
+      if (!sql) return Response.json({ ok: false, error: 'sql required' }, { status: 400 });
+      try {
+        if (/\b(BEGIN|COMMIT|ROLLBACK)\b/i.test(sql)) { env.DB.exec(sql); }
+        else {
+          env.DB.exec('BEGIN');
+          try { env.DB.exec(sql); env.DB.exec('COMMIT'); }
+          catch (e) { try { env.DB.exec('ROLLBACK'); } catch {} throw e; }
+        }
+      } catch (e) { return Response.json({ ok: false, error: String(e && e.message || e) }, { status: 400 }); }
+      const one = async (q) => { const r = await env.DB.prepare(q).first(); return r ? Object.values(r)[0] : 0; };
+      const counts = {};
+      for (const t of ['providers','customers','requests','provider_categories','lead_staging','matches','categories','districts','fail_logs','msg_queue']) {
+        try { counts[t] = await one('SELECT COUNT(*) FROM ' + t); } catch { counts[t] = null; }
+      }
+      return Response.json({ ok: true, counts });
+    }
     if (url.pathname === '/admin/diag' && req.method === 'GET') {
       const auth = req.headers.get('authorization') || '';
       if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });

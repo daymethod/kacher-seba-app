@@ -58,7 +58,7 @@ class Stmt {
   async first() { return db.prepare(this.sql).get(...this.args) || null; }
   async all() { return { results: db.prepare(this.sql).all(...this.args) }; }
 }
-const DB = { prepare: (sql) => new Stmt(sql) };
+const DB = { prepare: (sql) => new Stmt(sql), exec: (sql) => db.exec(sql) };
 
 // --- KV-compatible shim with TTL ---
 const STATE = {
