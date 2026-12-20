@@ -350,7 +350,7 @@ async function escalateStale(env){
 async function insertLeadD1(env, lead, parsed) {
   if (!env.DB) return { status: 'no_db' };
   const p = parsed || await aiParseLead(env, lead.full_info, lead.role, lead.mobile);
-  lead.mobile='0'+normMobile(lead.mobile).slice(2); if(p) p.mobile=lead.mobile;
+  lead.mobile='0'+normMobile(lead.mobile).slice(3); // 8801XXXXXXXXX -> 01XXXXXXXXX (chaos-pg caught slice(2) bad_mobile bug) if(p) p.mobile=lead.mobile;
   const validMobile = /^01[3-9]\d{8}$/.test(String(lead.mobile||''));
   const clear = (p.role === 'provider' || p.role === 'customer') && validMobile && p.name && p.district && (p.upazila || p.area);
   const status = clear ? 'imported' : 'needs_review';
@@ -367,7 +367,7 @@ async function insertLeadD1(env, lead, parsed) {
   const extra = p.role === 'provider' ? ',service_area,experience,mobile_confirmed,status,note,service_type' : ',note';
   const vals = [lead.psid, p.name, p.mobile, p.address, p.district, p.upazila, p.area, lead.at, lead.at];
   if (p.role === 'provider') vals.push(p.service_area, p.experience||null, lead.verified?1:0, 'active', p.note||null, (p.service_type==='individual'?'own_work':p.service_type)||null); else vals.push(p.note||null); // format-valid = counted (Ira)
-  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET name=excluded.name,address=COALESCE(excluded.address,${table}.address),district=excluded.district,upazila=COALESCE(excluded.upazila,${table}.upazila),area=COALESCE(excluded.area,${table}.area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,${table}.service_area),experience=COALESCE(excluded.experience,${table}.experience),note=COALESCE(excluded.note,${table}.note),service_type=COALESCE(excluded.service_type,${table}.service_type)':',note=COALESCE(excluded.note,${table}.note)'}`).bind(...vals).run();
+  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET name=excluded.name,address=COALESCE(excluded.address,${table}.address),district=excluded.district,upazila=COALESCE(excluded.upazila,${table}.upazila),area=COALESCE(excluded.area,${table}.area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,'+table+'.service_area),experience=COALESCE(excluded.experience,'+table+'.experience),note=COALESCE(excluded.note,'+table+'.note),service_type=COALESCE(excluded.service_type,'+table+'.service_type)':',note=COALESCE(excluded.note,'+table+'.note)'}`).bind(...vals).run();
   let rowId = r.meta && r.meta.last_row_id;
   if (!rowId || (r.meta && r.meta.changes === 0)) {
     const ex = await env.DB.prepare(`SELECT id FROM ${table} WHERE mobile=?`).bind(p.mobile).first();
