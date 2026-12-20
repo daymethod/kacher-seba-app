@@ -92,6 +92,9 @@ const env = {
 const ctx = { waitUntil(p) { Promise.resolve(p).catch(e => console.log('waitUntil fail', e && e.message)); } };
 
 const server = http.createServer(async (req, res) => {
+  const started = Date.now();
+  console.log('REQ', new Date().toISOString(), req.method, req.url);
+  res.on('finish', () => console.log('RES', new Date().toISOString(), req.method, req.url, res.statusCode, (Date.now()-started)+'ms'));
   try {
     const chunks = [];
     for await (const c of req) chunks.push(c);
