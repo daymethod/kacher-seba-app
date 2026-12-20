@@ -1,0 +1,1 @@
+{"description":"কাছের সেবা Messenger webhook/AI/OTP app for FadeHost (Node.js, no external dependencies, built-in node:sqlite)","engines":{"node":">=22.5"},"name":"kacher-seba-messenger","private":true,"scripts":{"start":"node server.mjs"},"type":"module","version":"1.0.0"}
