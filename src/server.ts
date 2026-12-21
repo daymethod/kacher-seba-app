@@ -256,6 +256,8 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
     SMS_API_KEY: process.env.SMS_API_KEY,
     SMS_SENDER_ID: process.env.SMS_SENDER_ID,
     SYNC_TOKEN: process.env.SYNC_TOKEN,
+    EMAIL_API_URL: process.env.EMAIL_API_URL,
+    EMAIL_API_KEY: process.env.EMAIL_API_KEY,
     ...envOverrides,
   };
   const ctx = { waitUntil(p: Promise<unknown>) { Promise.resolve(p).catch((e: any) => console.log('waitUntil fail', e && e.message)); } };

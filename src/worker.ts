@@ -28,6 +28,8 @@ export interface Env {
   SMS_API_KEY?: string;
   SMS_SENDER_ID?: string;
   SYNC_TOKEN?: string;
+  EMAIL_API_URL?: string;
+  EMAIL_API_KEY?: string;
 }
 export interface ChatMessage {
   role: string;
@@ -271,6 +273,39 @@ async function failLog(env: Env, stage: string, detail: Row){
   }catch (e: any){console.log('failLog insert fail',e.message);}
 }
 
+
+// Deterministic model-error email (Ira 2026-12-21): NO AI involved.
+// POSTs full error list to EMAIL_API_URL (Apps Script MailApp web app),
+// recipient fixed. Dedupe same provider+error 15 minutes via kv.
+async function emailModelErrors(env: Env, errors: any[]) {
+  if (!errors.length || !env.EMAIL_API_URL) return;
+  try {
+    const sig = errors.map(e => e.provider + ':' + (e.status || '') + ':' + String(e.error || '').slice(0, 80)).join('|');
+    const key = 'modelerr:' + sig.slice(0, 180);
+    if (env.STATE) {
+      const seen = await env.STATE.get(key);
+      if (seen) return;
+      await env.STATE.put(key, String(Date.now()), { expirationTtl: 900 });
+    }
+    const body = [
+      'কাছের সেবা model error alert',
+      'Time: ' + new Date().toISOString(),
+      'Errors (' + errors.length + '):',
+      ...errors.map((e, i) => (i + 1) + '. Provider: ' + e.provider + '\n   Model: ' + e.model +
+        '\n   Stage: ' + e.stage + '\n   Status: ' + (e.status || '-') +
+        '\n   Latency ms: ' + (e.latency_ms || '-') + '\n   Error: ' + e.error),
+      '',
+      'Sent automatically by the app code. No AI used to send this email.',
+    ].join('\n');
+    const res = await fetch(env.EMAIL_API_URL, { method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '000romjanali@gmail.com',
+        subject: '[কাছের সেবা] Model error: ' + errors.map(e => e.provider).join(', '),
+        body, secret: env.EMAIL_API_KEY || '' }) });
+    console.log('model error email', res.status);
+  } catch (e: any) { console.log('model error email fail', e.message); }
+}
+
 async function callAI(env: Env, messages: ChatMessage[]) {
   // Ira 2026-12-21 AI chain, sequential (no parallel race, protect quotas):
   // SubQ Savant primary -> Enrai GLM 5.2 -> Z.ai glm-4.5-flash (thinking
@@ -280,8 +315,9 @@ async function callAI(env: Env, messages: ChatMessage[]) {
     { name: 'Enrai', url: 'https://enrai.web.id/v1/chat/completions', key: env.ENRAI_API_KEY, model: 'GLM 5.2', headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 30000, extra: {} as Record<string, any> },
     { name: 'Zai', url: 'https://api.z.ai/api/paas/v4/chat/completions', key: env.ZAI_API_KEY, model: 'glm-4.5-flash', headers: {} as Record<string,string>, timeout: 24000, extra: { thinking: { type: 'disabled' } } as Record<string, any> },
   ];
+  const modelErrors: any[] = [];
   for (const p of providers) {
-    if (!p.key) { await failLog(env,'ai_no_key',{provider:p.name,model:p.model,error:'missing_key_skip'}); continue; }
+    if (!p.key) { modelErrors.push({provider:p.name,model:p.model,stage:'ai_no_key',error:'missing_key_skip'}); await failLog(env,'ai_no_key',{provider:p.name,model:p.model,error:'missing_key_skip'}); continue; }
     const msgs = messages.map(m => ({ ...m })); const aiStarted = Date.now();
     try {
       const res = await fetch(p.url, {
@@ -290,15 +326,16 @@ async function callAI(env: Env, messages: ChatMessage[]) {
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
         body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
       });
-      if (!res.ok) { await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:'http_error',latency_ms:Date.now()-aiStarted}); continue; }
+      if (!res.ok) { const errText=(await res.text().catch(()=>'')).slice(0,500); modelErrors.push({provider:p.name,model:p.model,stage:'ai_http',status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); continue; }
       const j = await res.json();
       const msg=j.choices?.[0]?.message;
       if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=''; try{q=JSON.parse(tc.function.arguments).query||''}catch{} const web=await webSearch(q); msgs.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(p.timeout),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages:msgs,...p.extra})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
       const out = msg?.content?.trim();
-      if (out) return out;
-      await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
-    } catch (e: any) { await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); }
+      if (out) { if (modelErrors.length) await emailModelErrors(env, modelErrors); return out; }
+      modelErrors.push({provider:p.name,model:p.model,stage:'ai_empty',error:'empty_response'}); await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
+    } catch (e: any) { modelErrors.push({provider:p.name,model:p.model,stage:'ai_fail',error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); }
   }
+  if (modelErrors.length) await emailModelErrors(env, modelErrors);
   return null;
 }
 function stripMarkdown(s: unknown){return String(s||'').replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 $2').replace(/```[\s\S]*?```/g,m=>m.replace(/```\w*/g,'')).replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1').replace(/^#{1,6}\s+/gm,'').replace(/[*#`|]/g,'');}
