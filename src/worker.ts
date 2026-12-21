@@ -1857,7 +1857,7 @@ export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderA
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
 function normMobile(m: unknown){let d=String(m||'').replace(/\D/g,''); if(d.startsWith('880'))return d; if(d.startsWith('0'))return '88'+d; return d;}
 // OTP hash: HMAC-SHA256 keyed with a server secret (APP_SECRET, else
-// SYNC_TOKEN); code/hash never logged. Legacy sha256 pending codes (2-min
+// SYNC_TOKEN); code/hash never logged. Legacy sha256 pending codes (5-min
 // expiry) simply fail once after deploy and the user re-requests.
 async function otpHash(env: Env, code: string, psid: string){return hmacHex(env.APP_SECRET||env.SYNC_TOKEN||'kacher-seba-otp','otp:'+psid+':'+code);}
 async function sendSms(env: Env, mobile: string, message: string) {
@@ -1878,7 +1878,7 @@ async function sendSms(env: Env, mobile: string, message: string) {
 }
 async function sendOtpSms(env: Env, mobile: string, code: string) {
   if (!env.SMS_API_KEY) return false;
-  const body = new URLSearchParams({ api_key: env.SMS_API_KEY, senderid: env.SMS_SENDER_ID || '8809617613506', number: normMobile(mobile), message: 'আপনার কাছের সেবা-র যাচাই কোড: ' + code + '\nমেয়াদ: ২ মিনিট', type: 'unicode' });
+  const body = new URLSearchParams({ api_key: env.SMS_API_KEY, senderid: env.SMS_SENDER_ID || '8809617613506', number: normMobile(mobile), message: 'আপনার কাছের সেবা-র যাচাই কোড: ' + code + '\nমেয়াদ: ৫ মিনিট', type: 'unicode' });
   try { const r = await fetch('https://bulksmsbd.net/api/smsapi', { method: 'POST', body, signal: AbortSignal.timeout(15000) }); const j = await r.json(); const ok = Number(j.response_code) === 202; if (!ok) await failLog(env, 'sms_otp', { status: Number(j.response_code) || r.status, error: 'sms_rejected' }); return ok; } catch (e: any) { await failLog(env, 'sms_otp', { error: e.name + ': ' + e.message }); return false; }
 }
 function bnDigits(t: unknown){return String(t||'').replace(/[০-৯]/g,d=>String('০১২৩৪৫৬৭৮৯'.indexOf(d)));}
@@ -1947,7 +1947,7 @@ async function handleOtpReply(env: Env, psid: string, textRaw: string){
   let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
   if(!p) return false;
   if(Date.now()>p.exp){await env.STATE.delete('otp:'+psid);await send(env,psid,'কোডের মেয়াদ শেষ হয়ে গেছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান, নতুন কোড পাঠানো হবে।');return true;}
-  if(!timingSafeEqual(await otpHash(env,text,psid),String(p.hash||''))){p.attempts=(p.attempts||0)+1;if(p.attempts>=5){await env.STATE.delete('otp:'+psid);await send(env,psid,'অনেকবার ভুল কোড দেওয়া হয়েছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান।');}else{await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:120});await send(env,psid,'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এ পাওয়া ৬ সংখ্যার কোডটি আবার পাঠান।');}return true;}
+  if(!timingSafeEqual(await otpHash(env,text,psid),String(p.hash||''))){p.attempts=(p.attempts||0)+1;if(p.attempts>=5){await env.STATE.delete('otp:'+psid);await send(env,psid,'অনেকবার ভুল কোড দেওয়া হয়েছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান।');}else{await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:300});await send(env,psid,'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এ পাওয়া ৬ সংখ্যার কোডটি আবার পাঠান।');}return true;}
   await env.STATE.delete('otp:'+psid);
   await env.STATE.put('verified:'+psid+':'+normMobile(p.mobile),String(Date.now()),{expirationTtl:60*60*24*365});
   if(p.lead)p.lead.verified=true;
@@ -2113,9 +2113,9 @@ async function startOtpVerification(env: Env, psid: string, mobile: string, lead
     return { status: 'rate_limited', sent: false };
   }
   const code = String(Math.floor(100000 + Math.random() * 900000));
-  const pending = { mobile, hash: await otpHash(env, code, psid), exp: Date.now() + 2 * 60 * 1000,
+  const pending = { mobile, hash: await otpHash(env, code, psid), exp: Date.now() + 5 * 60 * 1000,
     attempts: 0, resends: 0, lastSent: Date.now(), lead, parsed };
-  if (env.STATE) await env.STATE.put('otp:' + psid, JSON.stringify(pending), { expirationTtl: 120 });
+  if (env.STATE) await env.STATE.put('otp:' + psid, JSON.stringify(pending), { expirationTtl: 300 });
   const sent = await sendOtpSms(env, mobile, code);
   if (sent) {
     await otpSendRecord(env, psid, mobile);
@@ -2152,8 +2152,8 @@ async function handleOtpResend(env: Env, psid: string, text: string){
   if(Date.now()-(p.lastSent||0)<60000){await send(env,psid,'অনুগ্রহ করে একটু অপেক্ষা করুন, SMS আসতে কিছুটা সময় লাগতে পারে। এক মিনিট পরও না এলে আবার জানান।');return true;}
   if(!(await otpSendAllowed(env,psid,p.mobile))){await failLog(env,'otp_rate_limit',{psid,error:'daily_limit_resend'});await send(env,psid,OTP_LIMIT_MSG);return true;}
   const code=String(Math.floor(100000+Math.random()*900000));
-  p.hash=await otpHash(env,code,psid);p.exp=Date.now()+2*60*1000;p.attempts=0;p.resends=(p.resends||0)+1;p.lastSent=Date.now();
-  await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:120});
+  p.hash=await otpHash(env,code,psid);p.exp=Date.now()+5*60*1000;p.attempts=0;p.resends=(p.resends||0)+1;p.lastSent=Date.now();
+  await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:300});
   const sent=await sendOtpSms(env,p.mobile,code);
   if(sent) await otpSendRecord(env,psid,p.mobile);
   await send(env,psid,sent?'নতুন যাচাই কোড আবার SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।':'দুঃখিত, এই মুহূর্তে কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
