@@ -1406,6 +1406,7 @@ const WAITING_MSG = WAITING_MSGS[0];
 const WAITING_AFTER_MS = 15000; // strict code timer: waiting message if AI reply not ready in 15s
 const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন — আপনি সেবা দিবেন নাকি সেবা নিবেন, আর কোন সেবা দরকার বা দেন, তা জানালেই আমরা সাহায্য করবো।';
 const NON_TEXT_REPLY = 'টেক্সট ছাড়া অন্য কোনো তথ্য গ্রহণ করা হয় না। অনুগ্রহ করে লিখে মেসেজ পাঠান।';
+const NON_TEXT_RETRY_MARKER = '\u0000NON_TEXT_REPLY'; // ai_retry marker: exact reply, no AI
 // Waiting guarantee (Ira 2026-12-21): the 15s timer starts at message
 // RECEIPT (enqueue), not inside handleTextAI before aiReply. It covers
 // queue-lock wait, deterministic handlers, summary, aiReply and
@@ -1413,7 +1414,7 @@ const NON_TEXT_REPLY = 'টেক্সট ছাড়া অন্য কোন�
 // of their message, WAITING_MSG is sent once for that turn; send failure
 // is fail-logged and retried. A real/deterministic reply sent in the
 // window suppresses it (lastMessageSentAt check).
-interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; text?: string; stage: number; stopped: boolean; stoppedReason?: string; turns: Map<string, string>; }
+interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; text?: string; stage: number; stopped: boolean; stoppedReason?: string; turns: Map<string, string>; awaitingRetry?: boolean; }
 // ONE waiting sequence per user at a time: a coalesced queue burst
 // shares a single waiting sequence instead of one timer per fragment.
 // Each inbound fragment is tracked and completed when its batch reply
@@ -1435,6 +1436,10 @@ function completeWaitingTurn(psid: string, turnKey: string) {
   const guard = waitingGuards.get(psid);
   if (!guard) return;
   guard.turns.delete(turnKey);
+  // All-model failure / send failure: handler finished but user has no
+  // real reply yet, only waiting. Keep the every-15s sequence alive
+  // (cap 20) until retry/fallback; completing the turn must not kill it.
+  if (!guard.turns.size && guard.awaitingRetry && !guard.stopped) return;
   if (!guard.turns.size) {
     guard.stopped = true; guard.stoppedReason = 'done';
     if (guard.timer) clearTimeout(guard.timer);
@@ -1457,13 +1462,32 @@ function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now(), text
   waitingGuards.set(psid, guard);
   const base = waitingAfterMs(env);
   const scheduleStage = (stage: number) => {
-    if (guard.stopped || stage >= WAITING_MAX_SENDS) { if (stage >= WAITING_MAX_SENDS) { guard.stopped = true; guard.stoppedReason = 'cap'; } return; }
+    if (guard.stopped || stage >= WAITING_MAX_SENDS) { if (stage >= WAITING_MAX_SENDS) { guard.stopped = true; guard.stoppedReason = 'cap'; guard.awaitingRetry = false; } return; }
     const at = receivedAt + base * (stage + 1); // every 15s from receipt
     guard.timer = setTimeout(() => { fire(stage, 1).catch(() => {}); }, Math.max(0, at - Date.now()));
     if (guard.timer && guard.timer.unref) guard.timer.unref();
   };
   const fire = async (stage: number, attempt: number): Promise<void> => {
-    if (guard.stopped || !guard.turns.size) return;
+    if (guard.stopped || (!guard.turns.size && !guard.awaitingRetry)) return;
+    // Real reply already delivered for this receipt: stop, no extra waiting.
+    if ((lastRealMessageSentAt.get(psid) || 0) >= receivedAt) {
+      guard.stopped = true; guard.stoppedReason = 'done'; guard.awaitingRetry = false;
+      if (waitingGuards.get(psid) === guard) waitingGuards.delete(psid);
+      return;
+    }
+    if (isSendRestricted(psid)) {
+      // Restriction cooldown: waiting physically cannot send. Zero Graph
+      // calls, no hammering; queue ONE merged retry for after cooldown.
+      guard.stopped = true; guard.stoppedReason = 'restricted'; guard.awaitingRetry = false;
+      const turnEntries = [...guard.turns.entries()];
+      const queuedText = turnEntries.map(([, t]) => t).filter(Boolean).join('\n') || guard.text || '';
+      if (queuedText) {
+        try { await scheduleAiRetry(env, psid, queuedText,
+          { nextAt: fbCooldownUntil(psid), turnKey: turnEntries[0]?.[0] }); } catch {}
+      }
+      try { await maybeSmsFallback(env, psid, guard.text || ''); } catch {}
+      return;
+    }
     if (stage < guard.stage) { scheduleStage(guard.stage); return; } // stage already sent (fast-failure path)
     guard.attempts++;
     const msg = WAITING_MSGS[stage === 0 ? 0 : (stage % 2 === 1 ? 1 : 2)]; // 1,2,3,2,3,...
@@ -1605,14 +1629,26 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
       } else await rescheduleSendFail(r, 'fallback');
       continue;
     }
+    // Non-text queued during restriction: exact deterministic reply only,
+    // AI must never process it (Ira 2026-12-21). Mixed merged text: strip
+    // marker, AI processes only the real written text.
+    const retryText = String(r.text || '').split('\n').filter((l: string) => l !== NON_TEXT_RETRY_MARKER).join('\n');
+    if (!retryText.trim()) {
+      const sent = await send(env, r.psid, NON_TEXT_REPLY);
+      if (sent && sent.ok) {
+        await appendSession(env, r.psid, 'assistant', NON_TEXT_REPLY);
+        await env.DB.prepare("UPDATE ai_retry SET status='done' WHERE id=?").bind(r.id).run(); n++;
+      } else await rescheduleSendFail(r, 'nontext-reply');
+      continue;
+    }
     let history: any[] = [], summary = '', session = null;
     if (env.STATE) {
       try { history = JSON.parse(await env.STATE.get('hist:' + r.psid) || '[]'); } catch {}
       summary = await env.STATE.get('summary:' + r.psid) || '';
       try { session = JSON.parse(await env.STATE.get('session:' + r.psid) || 'null'); } catch {}
     }
-    const retryHistory = [...history, { role: 'user', content: r.text }];
-    const reply = await aiReply(env, r.psid, r.text, { history: retryHistory, session, summary });
+    const retryHistory = [...history, { role: 'user', content: retryText }];
+    const reply = await aiReply(env, r.psid, retryText, { history: retryHistory, session, summary });
     if (reply) {
       const clean = stripMarkdown(reply);
       const sent = await send(env, r.psid, clean);
@@ -1815,7 +1851,7 @@ export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderA
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
-  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
+  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -1981,6 +2017,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
           // Handled but its send failed: waiting guard fires at 15s and a
           // retry row guarantees a later real reply/fallback. Generic text
           // so an OTP code is never stored in ai_retry.
+          guard.awaitingRetry = true; // waiting sequence must survive handler return
           await failLog(env, 'deterministic_send', { psid, error: handler.name + ' handled but no outbound sent' });
           try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান', { turnKey: turn }); }
           catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
@@ -2026,6 +2063,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     // is not final — schedule retry 20m x3 then FALLBACK_MSG, guaranteed
     // delivery. Fast failure before 15s: send waiting now, once.
     if (!reply) {
+      guard.awaitingRetry = true; // keep every-15s waiting until retry/fallback, not silence
       try { await scheduleAiRetry(env, psid, text, { turnKey: turn }); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
       if (!waitingSent && (lastMessageSentAt.get(psid) || 0) < receivedAt) {
         const wSent = await send(env, psid, WAITING_MSG);
@@ -2051,6 +2089,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       const sent = await send(env, psid, reply);
       replySent = !!(sent && sent.ok);
       if (!replySent) {
+        guard.awaitingRetry = true;
         await failLog(env, 'reply_send', { psid, status: sent?.status || 0, error: 'reply send failed' });
         try { await scheduleAiRetry(env, psid, text, { turnKey: turn }); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
         if ((sent as any)?.restricted) { try { await maybeSmsFallback(env, psid, text); } catch {} }
@@ -2129,7 +2168,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   } catch (e: any) { await failLog(env,'handle_text_ai',{psid,error:e.message,msg_len:text.length});
     if (!replySent && (lastMessageSentAt.get(psid) || 0) < receivedAt) {
       const sent = await send(env, psid, FALLBACK_MSG).catch(() => null);
-      if (!(sent && sent.ok)) {
+      if (!(sent && sent.ok)) { guard.awaitingRetry = true;
         try { await scheduleAiRetry(env, psid, text, { turnKey: turn }); } catch (e2: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e2.message }); }
       }
     } }
@@ -2145,8 +2184,8 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
 // and coalesced/joined into ONE AI turn/reply. Messages spaced more
 // than 2s apart, or beyond the 8s span, form separate batches/replies.
 // Non-text (like/emoji/audio/video/pdf/photo) is never merged into a
-// text batch: it keeps its own reply (AI dynamic, exact fallback at
-// 15s) in arrival order. Duplicate-mid guard, per-user lock, outbound
+// text batch: it keeps its own exact deterministic reply (no AI)
+// in arrival order. Duplicate-mid guard, per-user lock, outbound
 // serialization + pacing and restriction cooldown are unchanged.
 const QUEUE_QUIET_MS = 2000;      // burst coalescing quiet window
 const QUEUE_MAX_WAIT_MS = 8000;   // max hold from first message of a burst
@@ -2262,46 +2301,25 @@ async function processQueue(env: Env, psid: string) {
   if (!batchFailed && left && left.n > 0) await processQueue(env, psid);
 }
 
-// Ira 2026-12-21 07:48 + 07:54 MST: "don't accept photo or anything
-// without text" — exact fallback: NON_TEXT_REPLY above. Design: user
-// sends anything without text (photo/CV/audio/sticker/like/attachment)
-// -> AI first tries to say this dynamically in its own wording (same
-// meaning); if AI says nothing within 15 seconds, send the exact
-// fallback and NO AI reply after (late AI reply suppressed for that
-// turn). No waiting-message sequence for a non-text turn; the 15s
-// fallback replaces it. Photo alone never counts as registration info,
-// never inserted. Photo+caption text processed as text normally.
-// Restriction cooldown still applies. No timed fallback while AI is
-// working on a TEXT turn (Ira rejected that).
+// Ira 2026-12-21: "Don't give anything without text to AI, AI
+// shouldn't proceed them." Supersedes AI-dynamic-first: non-text gets
+// NO AI call, only exact NON_TEXT_REPLY immediately. Photo alone never
+// counts as registration info, never inserted. Photo+caption text
+// processed as text normally. Restriction cooldown still applies.
 async function handleNonTextInbound(env: Env, psid: string, kind = 'attachment', turnKey?: string) {
+  // Ira 2026-12-21: "Don't give anything without text to AI, AI
+  // shouldn't proceed them." NO AI call at all for photo/like/emoji/
+  // audio/video/PDF/sticker/attachment without text. Only the exact
+  // deterministic reply, sent immediately. No DB insert, no waiting
+  // sequence. Restriction cooldown: send() gate queues merged retry
+  // (marker row -> exact reply after cooldown, still no AI).
   const receivedAt = Date.now();
   if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
-  await appendSession(env, psid, 'user', '[' + kind + ' পাঠিয়েছেন, লেখা নেই]');
-  // Like-button/sticker/photo each get their own reply in arrival
-  // order via the same per-user sequential path; never merged into a
-  // text batch. Outbound pacing/serialization prevents a send burst.
   await senderAction(env, psid, 'mark_seen').catch(() => {});
-  let history: any[] = [], summary = '', session = null;
-  if (env.STATE) {
-    try { history = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
-    summary = await env.STATE.get('summary:' + psid) || '';
-    try { session = JSON.parse(await env.STATE.get('session:' + psid) || 'null'); } catch {}
-  }
-  const prompt = 'ব্যবহারকারী টেক্সট ছাড়া ' + kind + ' পাঠিয়েছেন। তুমি নিজের ভাষায় ভদ্রভাবে এই অর্থে উত্তর দাও: টেক্সট ছাড়া অন্য কোনো কিছু গ্রহণ করা হয় না, অনুগ্রহ করে লিখে মেসেজ পাঠান। প্রয়োজনে সেবা দিবেন নাকি সেবা নিবেন এবং নাম, মোবাইল নম্বর, জেলা, থানা, এলাকা/গ্রাম, কোন সেবা — এগুলো লিখে পাঠাতে বলতে পারো। ছবি/অডিও থেকে কোনো তথ্য নেওয়া হয়েছে বলবে না।';
-  const aiPromise = aiReply(env, psid, prompt, { history: [...history, { role: 'user', content: prompt }], session, summary })
-    .catch(() => null);
-  const timeoutMs = waitingAfterMs(env); // 15s prod
-  const raced = await Promise.race([
-    aiPromise.then(r => ({ kind: 'ai' as const, reply: r })),
-    sleep(timeoutMs).then(() => ({ kind: 'timeout' as const, reply: null })),
-  ]);
-  // AI dynamic reply in time, else exact fallback (also on fast AI
-  // failure). Late AI result is discarded by the race: never sent.
-  const replyText = raced.kind === 'ai' && raced.reply ? stripMarkdown(raced.reply) : NON_TEXT_REPLY;
-  const sent: any = await send(env, psid, replyText);
-  if (sent && sent.ok) { await appendSession(env, psid, 'assistant', replyText); return { ok: true, via: raced.kind === 'ai' && raced.reply ? 'ai' : 'fallback' }; }
+  const sent: any = await send(env, psid, NON_TEXT_REPLY);
+  if (sent && sent.ok) { await appendSession(env, psid, 'assistant', NON_TEXT_REPLY); return { ok: true, via: 'exact' }; }
   await failLog(env, 'nontext_send', { psid, status: sent?.status || 0, error: 'non-text reply send failed kind ' + kind });
-  try { await scheduleAiRetry(env, psid, 'আমি ছবি/অডিও পাঠিয়েছি, লিখে তথ্য দিতে হবে কিনা জানান', turnKey ? { turnKey } : undefined); } catch {}
+  try { await scheduleAiRetry(env, psid, NON_TEXT_RETRY_MARKER, turnKey ? { turnKey } : undefined); } catch {}
   if (sent && sent.restricted && env.STATE && await env.STATE.get('otp:' + psid)) {
     try { await maybeSmsFallback(env, psid, 'রেজিস্ট্রেশন যাচাই', true); } catch {}
   }
