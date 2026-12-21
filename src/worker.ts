@@ -1933,7 +1933,7 @@ async function handleOtpReply(env: Env, psid: string, textRaw: string){
 
 
 async function handleOtpResend(env: Env, psid: string, text: string){
-  if(!env.STATE||!/আসেনি|পাইনি|আসে নাই|পাই নাই|resend|আবার পাঠান|আবার পাঠাও/i.test(text)) return false;
+  if(!env.STATE||!/আসে\s*নি|পাই\s*নি|আসে\s*নাই|পাই\s*নাই|আসে\s*নায়|পাই\s*নায়|আসছে\s*না|পাচ্ছি\s*না|resend|আবার পাঠান|আবার পাঠাও|didn'?t (get|receive)|didnt (get|receive)|not received|no (sms|code)/i.test(text.normalize('NFC'))) return false;
   let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
   if(!p) return false;
   if((p.resends||0)>=3){await send(env,psid,'অনেকবার কোড পাঠানো হয়েছে। অনুগ্রহ করে মোবাইল নম্বরটি ঠিক আছে কিনা যাচাই করে আবার পাঠান।');return true;}
