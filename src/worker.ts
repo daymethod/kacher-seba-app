@@ -2713,11 +2713,8 @@ export default {
       if (mobile.startsWith('+880')) mobile = '0' + mobile.slice(4);
       else if (mobile.startsWith('880')) mobile = '0' + mobile.slice(3);
       if (!/^01[3-9]\d{8}$/.test(mobile)) return Response.json({ ok: false, sent: false }, { status: 400 });
-      if (env.STATE) {
-        const guardKey = 'test-sms:' + await hmacHex(env.SYNC_TOKEN, 'test-sms:' + mobile);
-        if (await env.STATE.get(guardKey)) return Response.json({ ok: false, sent: false }, { status: 429 });
-        await env.STATE.put(guardKey, '1', { expirationTtl: 10 * 60 });
-      }
+      // Ira 2026-12-21: no test rate guard (admin token auth remains).
+      // Real OTP rate limits elsewhere are unchanged.
       const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
       const sent = await sendOtpSms(env, mobile, code);
       return Response.json({ ok: sent, sent }, { status: sent ? 200 : 502 });
