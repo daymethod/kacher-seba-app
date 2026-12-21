@@ -1847,7 +1847,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, handleOtpResend, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, extractOtpCode, handleOtpReply, handleOtpResend, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
@@ -1941,11 +1941,24 @@ async function handlePlaceAnswer(env: Env, psid: string, text: string) {
   return true;
 }
 
+function extractOtpCode(textRaw: string): string | null {
+  const raw = bnDigits(String(textRaw || ''));
+  const exact = raw.replace(/[\s-]/g, '');
+  if (/^\d{6}$/.test(exact)) return exact;
+  // SK Sakil 2026-12-22: users may forward the whole verification SMS
+  // ("আপনার কাছের সেবা-র যাচাই কোড: 123456\nমেয়াদ: ৫ মিনিট") or write
+  // the code inside a sentence. Accept one unambiguous standalone
+  // 6-digit candidate; a mobile number never matches (11 digits), and
+  // two different candidates are ambiguous, so do not guess.
+  const candidates = [...new Set([...raw.matchAll(/(?<!\d)(\d{6})(?!\d)/g)].map(m => m[1]))];
+  return candidates.length === 1 ? candidates[0] : null;
+}
 async function handleOtpReply(env: Env, psid: string, textRaw: string){
-  const text=bnDigits(textRaw).replace(/[\s-]/g,'');
-  if(!env.STATE||!/^\d{6}$/.test(text)) return false;
+  if(!env.STATE) return false;
   let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
   if(!p) return false;
+  const text = extractOtpCode(textRaw);
+  if(!text) return false;
   if(Date.now()>p.exp){await env.STATE.delete('otp:'+psid);await send(env,psid,'কোডের মেয়াদ শেষ হয়ে গেছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান, নতুন কোড পাঠানো হবে।');return true;}
   if(!timingSafeEqual(await otpHash(env,text,psid),String(p.hash||''))){p.attempts=(p.attempts||0)+1;if(p.attempts>=5){await env.STATE.delete('otp:'+psid);await send(env,psid,'অনেকবার ভুল কোড দেওয়া হয়েছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান।');}else{await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:300});await send(env,psid,'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এ পাওয়া ৬ সংখ্যার কোডটি আবার পাঠান।');}return true;}
   await env.STATE.delete('otp:'+psid);
