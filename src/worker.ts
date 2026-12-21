@@ -1089,16 +1089,16 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
   const out = await callAI(env, messages, psid);
   return out ? guardVerifiedOtpReply(stripToolMarkup(out), verified) : out;
 }
-const PAGE_CSS = `*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:linear-gradient(180deg,#ecfeff 0,#f0fdfa 42%,#fff7ed 100%);color:#134e4a;line-height:1.75}.wrap{max-width:920px;margin:0 auto;padding:22px 18px 48px}.nav{position:sticky;top:12px;z-index:5;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);border:1px solid #99f6e4;border-radius:999px;padding:10px;box-shadow:0 12px 32px rgba(15,118,110,.16)}.nav a{text-decoration:none;font-weight:800;border-radius:999px;padding:10px 18px;color:#0f766e;background:#ccfbf1}.nav a.chat{background:#f97316;color:#fff}.nav a.active{background:#0f766e;color:#fff}.hero{margin-top:22px;background:radial-gradient(circle at top right,#2dd4bf 0,transparent 34%),linear-gradient(135deg,#0f766e,#115e59 58%,#134e4a);color:#fff;border-radius:32px;padding:44px 30px;text-align:center;box-shadow:0 22px 50px rgba(15,118,110,.28)}.brand{letter-spacing:3px;font-weight:900;color:#99f6e4;margin:0 0 10px}.hero h1{font-size:clamp(34px,6vw,56px);line-height:1.12;margin:0 0 14px}.hero p{max-width:720px;margin:0 auto;color:#ccfbf1;font-size:18px}.badge{display:inline-block;margin-top:20px;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:8px 16px;font-weight:700}.card{background:rgba(255,255,255,.96);border:1px solid #ccfbf1;border-radius:26px;padding:28px;margin-top:20px;box-shadow:0 14px 36px rgba(19,78,74,.09)}.card h2{margin:0 0 12px;color:#0f766e;font-size:26px;line-height:1.3}.card h3{color:#115e59;margin:20px 0 6px}.card p,.card li{font-size:16.5px}.card ul,.card ol{padding-left:24px}.callout{background:#fff7ed;border-left:6px solid #f97316;border-radius:18px;padding:18px 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}.mini{background:#f0fdfa;border:1px solid #99f6e4;border-radius:20px;padding:18px}.mini strong{color:#0f766e}.cta{text-align:center;background:linear-gradient(135deg,#fff7ed,#ecfeff)}.btn{display:inline-block;margin:8px;padding:14px 26px;border-radius:999px;background:#f97316;color:#fff;text-decoration:none;font-weight:900;box-shadow:0 12px 26px rgba(249,115,22,.28)}.btn.secondary{background:#0f766e;box-shadow:0 12px 26px rgba(15,118,110,.24)}footer{text-align:center;color:#527a76;margin-top:28px}footer a{color:#0f766e;font-weight:800;text-decoration:none;margin:0 8px}@media(max-width:640px){.nav{border-radius:24px}.nav a{padding:9px 13px}.hero{padding:34px 20px}.card{padding:22px 18px}}`;
+const PAGE_CSS = `*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:linear-gradient(180deg,#ecfeff 0,#f0fdfa 42%,#fff7ed 100%);color:#134e4a;line-height:1.75}.wrap{max-width:920px;margin:0 auto;padding:22px 18px 48px}.nav{position:sticky;top:12px;z-index:5;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);border:1px solid #99f6e4;border-radius:999px;padding:10px;box-shadow:0 12px 32px rgba(15,118,110,.16)}.nav a{display:inline-block;text-decoration:none;font-weight:900;border:2px solid #0f766e;border-radius:999px;padding:13px 22px;color:#0f766e;background:#fff;font-size:17px;box-shadow:0 6px 16px rgba(15,118,110,.18)}.nav a.chat{background:#f97316;color:#fff}.nav a.active{background:#0f766e;color:#fff}.hero{margin-top:22px;background:radial-gradient(circle at top right,#2dd4bf 0,transparent 34%),linear-gradient(135deg,#0f766e,#115e59 58%,#134e4a);color:#fff;border-radius:32px;padding:44px 30px;text-align:center;box-shadow:0 22px 50px rgba(15,118,110,.28)}.brand{letter-spacing:3px;font-weight:900;color:#99f6e4;margin:0 0 10px}.hero h1{font-size:clamp(34px,6vw,56px);line-height:1.12;margin:0 0 14px}.hero p{max-width:720px;margin:0 auto;color:#ccfbf1;font-size:18px}.badge{display:inline-block;margin-top:20px;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:8px 16px;font-weight:700}.card{background:rgba(255,255,255,.96);border:1px solid #ccfbf1;border-radius:26px;padding:28px;margin-top:20px;box-shadow:0 14px 36px rgba(19,78,74,.09)}.card h2{margin:0 0 12px;color:#0f766e;font-size:26px;line-height:1.3}.card h3{color:#115e59;margin:20px 0 6px}.card p,.card li{font-size:16.5px}.card ul,.card ol{padding-left:24px}.callout{background:#fff7ed;border-left:6px solid #f97316;border-radius:18px;padding:18px 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}.mini{background:#f0fdfa;border:1px solid #99f6e4;border-radius:20px;padding:18px}.mini strong{color:#0f766e}.cta{text-align:center;background:linear-gradient(135deg,#fff7ed,#ecfeff)}.btn{display:inline-block;margin:8px;padding:14px 26px;border-radius:999px;background:#f97316;color:#fff;text-decoration:none;font-weight:900;box-shadow:0 12px 26px rgba(249,115,22,.28)}.btn.secondary{background:#0f766e;box-shadow:0 12px 26px rgba(15,118,110,.24)}footer{text-align:center;color:#527a76;margin-top:28px}footer a{color:#0f766e;font-weight:800;text-decoration:none;margin:0 8px}@media(max-width:640px){.nav{border-radius:24px}.nav a{padding:9px 13px}.hero{padding:34px 20px}.card{padding:22px 18px}}`;
 function infoPage(active: string, title: string, subtitle: string, body: string) {
   const link = (key: string, href: string, label: string) =>
     `<a class="${key === 'chat' ? 'chat' : key === active ? 'active' : ''}" href="${href}">${label}</a>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} — Kacher Seba</title><meta name="description" content="${subtitle}"><style>${PAGE_CSS}</style></head><body><main class="wrap">
 <nav class="nav" aria-label="Kacher Seba pages">${link('chat','https://m.me/kacherseba','Chat')}${link('about','/about','About')}${link('privacy','/privacy','Privacy Policy')}${link('deletion','/data-deletion','User Data Deletion')}${link('terms','/terms','Terms of Service')}</nav>
-<section class="hero"><p class="brand">KACHER SEBA • কাছের সেবা</p><h1>${title}</h1><p>${subtitle}</p><span class="badge">Last updated: 22 December 2026</span></section>
+<section class="hero"><p class="brand">KACHER SEBA • কাছের সেবা</p><h1>${title}</h1><p>${subtitle}</p><span class="badge">Last updated: 22 December 2026</span><div style="display:flex;flex-wrap:wrap;gap:12px;justify-content:center;margin-top:24px"><a class="btn" href="https://m.me/kacherseba">Chat</a><a class="btn secondary" href="/about">About</a><a class="btn secondary" href="/privacy">Privacy Policy</a><a class="btn secondary" href="/data-deletion">User Data Deletion</a><a class="btn secondary" href="/terms">Terms of Service</a></div></section>
 ${body}
 <section class="card cta"><h2>Need help or want to start?</h2><p>Message the Kacher Seba Facebook Page. Write <strong>“সেবা নেবো”</strong> if you need a service, or <strong>“সেবা দেবো”</strong> if you want to provide a service.</p><a class="btn" href="https://m.me/kacherseba">Chat on Messenger</a><a class="btn secondary" href="https://www.facebook.com/kacherseba">Visit Facebook Page</a></section>
-<footer><a href="/about">About</a>·<a href="/privacy">Privacy Policy</a>·<a href="/data-deletion">User Data Deletion</a>·<a href="/terms">Terms of Service</a>·<a href="/terms">Terms of Service</a><p>© Kacher Seba. Local services, closer to home.</p></footer>
+<footer><a href="/about">About</a>·<a href="/privacy">Privacy Policy</a>·<a href="/data-deletion">User Data Deletion</a>·<a href="/terms">Terms of Service</a><p>© Kacher Seba. Local services, closer to home.</p></footer>
 </main></body></html>`;
 }
 const ABOUT = infoPage('about', 'কাছের সেবা সম্পর্কে', 'বাংলাদেশে আপনার এলাকার সেবাদাতার সঙ্গে সহজে যুক্ত হওয়ার Messenger-ভিত্তিক সেবা। সেবা দরকার হলে জানান, সেবা দিতে চাইলে রেজিস্ট্রেশন করুন।', `
@@ -2731,8 +2731,11 @@ footer{text-align:center;margin-top:26px;font-size:15px}footer a{color:#0f766e;f
 <h1>আপনার কাছের সেবাদাতা,<br>এক মেসেজেই</h1>
 <p>কাছের সেবা আপনার এলাকার সেবাদাতাদের সঙ্গে আপনাকে যুক্ত করে। সেবা দরকার হলে Messenger-এ লিখুন <strong>“সেবা নেবো”</strong>, আর আপনি সেবা দিতে চাইলে লিখুন <strong>“সেবা দেবো”</strong>। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি।</p>
 <div class="btns">
-<a class="btn btn-main" href="https://m.me/kacherseba">Messenger-এ মেসেজ করুন</a>
-<a class="btn btn-alt" href="https://www.facebook.com/kacherseba">Facebook পেজ</a>
+<a class="btn btn-main" href="https://m.me/kacherseba">Chat</a>
+<a class="btn btn-alt" href="/about">About</a>
+<a class="btn btn-alt" href="/privacy">Privacy Policy</a>
+<a class="btn btn-alt" href="/data-deletion">User Data Deletion</a>
+<a class="btn btn-alt" href="/terms">Terms of Service</a>
 </div>
 </section>
 <section class="card">
@@ -2793,6 +2796,45 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContextLike) {
     const url = new URL(req.url);
     if (url.pathname === '/health') return Response.json({ ok: true, service: 'kacher-seba-messenger' });
+
+    if (url.pathname === '/admin/messenger-profile' && (req.method === 'POST' || req.method === 'GET')) {
+      // Messenger persistent menu beside chat input + greeting + ice
+      // breakers (Ira 2026-12-21). Buttons: About, Privacy Policy, More
+      // (User Data Deletion, Terms of Service, stop/start notifications).
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      if (!env.PAGE_ACCESS_TOKEN) return Response.json({ ok: false, error: 'PAGE_ACCESS_TOKEN missing' }, { status: 500 });
+      const profileUrl = GRAPH + '/me/messenger_profile?access_token=' + encodeURIComponent(env.PAGE_ACCESS_TOKEN);
+      if (req.method === 'GET') {
+        const r = await fetch(profileUrl + '&fields=persistent_menu,greeting,ice_breakers,get_started');
+        return Response.json({ ok: r.ok, status: r.status, profile: await r.json().catch(() => null) });
+      }
+      const base = 'https://kacher-seba.fadehost.app';
+      const body = {
+        get_started: { payload: 'GET_STARTED' },
+        greeting: [{ locale: 'default', text: 'কাছের সেবায় স্বাগতম। সেবা দিতে চাইলে লিখুন সেবা দেবো, সেবা দরকার হলে লিখুন সেবা নেবো।' }],
+        ice_breakers: [{ locale: 'default', call_to_actions: [
+          { question: 'সেবা দেবো', payload: 'সেবা দেবো' },
+          { question: 'সেবা নেবো', payload: 'সেবা নেবো' },
+          { question: 'আমার তথ্য মুছে দিন', payload: 'আমার তথ্য মুছে দিন' },
+          { question: 'নোটিফিকেশন বন্ধ করুন', payload: 'নোটিফিকেশন বন্ধ করুন' },
+        ] }],
+        persistent_menu: [{ locale: 'default', composer_input_disabled: false, call_to_actions: [
+          { type: 'web_url', title: 'About', url: base + '/about', webview_height_ratio: 'full' },
+          { type: 'web_url', title: 'Privacy Policy', url: base + '/privacy', webview_height_ratio: 'full' },
+          { type: 'nested', title: 'More', call_to_actions: [
+            { type: 'web_url', title: 'User Data Deletion', url: base + '/data-deletion', webview_height_ratio: 'full' },
+            { type: 'web_url', title: 'Terms of Service', url: base + '/terms', webview_height_ratio: 'full' },
+            { type: 'postback', title: 'নোটিফিকেশন বন্ধ করুন', payload: 'নোটিফিকেশন বন্ধ করুন' },
+            { type: 'postback', title: 'নোটিফিকেশন চালু করুন', payload: 'নোটিফিকেশন চালু করুন' },
+            { type: 'postback', title: 'আমার তথ্য মুছে দিন', payload: 'আমার তথ্য মুছে দিন' },
+          ] },
+        ] }],
+      };
+      const r = await fetch(profileUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const out: any = await r.json().catch(() => null);
+      return Response.json({ ok: r.ok && !!(out && out.result === 'success'), status: r.status, result: out && out.result, error: out && out.error ? { message: out.error.message, code: out.error.code, subcode: out.error.error_subcode } : null });
+    }
     if (url.pathname === '/admin/cleanup-otp' && req.method === 'POST') {
       const auth = req.headers.get('authorization') || '';
       if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
