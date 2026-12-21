@@ -303,6 +303,45 @@ async function callAI(env: Env, messages: ChatMessage[]) {
 }
 function stripMarkdown(s: unknown){return String(s||'').replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 $2').replace(/```[\s\S]*?```/g,m=>m.replace(/```\w*/g,'')).replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1').replace(/^#{1,6}\s+/gm,'').replace(/[*#`|]/g,'');}
 async function webSearch(q: string){try{const r=await fetch('https://api.duckduckgo.com/?q='+encodeURIComponent(q)+'&format=json&no_html=1&skip_disambig=1',{signal:AbortSignal.timeout(8000)});const j=await r.json();return [j.AbstractText,...(j.RelatedTopics||[]).slice(0,3).map((x: any)=>x.Text)].filter(Boolean).join(' | ').slice(0,1200)}catch (e: any){return ''}}
+
+// Context/session capacity test (Ira 2026-12-21): synthetic history only,
+// needle recall at start, no personal data, keys never returned.
+async function modelContextTest(env: Env, providerName: string, messageCount: number, charsPerMessage: number) {
+  const providers: Record<string, any> = {
+    SubQ: { url: 'https://api.subq.ai/v1/chat/completions', key: env.SUBQ_API_KEY, model: 'subq-savant-latest', headers: {}, timeout: 60000, extra: {} },
+    Enrai: { url: 'https://enrai.web.id/v1/chat/completions', key: env.ENRAI_API_KEY, model: 'GLM 5.2', headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 60000, extra: {} },
+    Zai: { url: 'https://api.z.ai/api/paas/v4/chat/completions', key: env.ZAI_API_KEY, model: 'glm-4.5-flash', headers: {}, timeout: 60000, extra: { thinking: { type: 'disabled' } } },
+  };
+  const p = providers[providerName];
+  if (!p) return { ok: false, error: 'unknown provider' };
+  if (!p.key) return { ok: false, provider: providerName, model: p.model, error: 'missing_key' };
+  const needle = 'NEEDLE-7429-DHAKA-ELECTRICIAN';
+  const filler = 'কাছের সেবা প্রোভাইডার রেজিস্ট্রেশন আলোচনা চলছে। '.repeat(Math.max(1, Math.floor(charsPerMessage / 48)));
+  const messages: ChatMessage[] = [{ role: 'system', content: 'তুমি কাছের সেবার সহকারী। শেষ প্রশ্নের উত্তর শুধু কোডটি দিয়ে দাও।' },
+    { role: 'user', content: 'আমার গোপন কোড মনে রাখো: ' + needle }];
+  for (let i = 0; i < messageCount; i++) {
+    messages.push({ role: i % 2 ? 'assistant' : 'user', content: 'বার্তা ' + (i + 1) + ': ' + filler });
+  }
+  messages.push({ role: 'user', content: 'আমার গোপন কোড কী ছিল? শুধু কোডটি লেখো।' });
+  const totalChars = messages.reduce((a, m) => a + String(m.content).length, 0);
+  const started = Date.now();
+  try {
+    const res = await fetch(p.url, { method: 'POST', signal: AbortSignal.timeout(p.timeout),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
+      body: JSON.stringify({ model: p.model, messages, ...p.extra }) });
+    const latency = Date.now() - started;
+    if (!res.ok) return { ok: false, provider: providerName, model: p.model, messages: messages.length, total_chars: totalChars, status: res.status, latency_ms: latency, error: (await res.text()).slice(0, 200) };
+    const j = await res.json();
+    const out = String(j.choices?.[0]?.message?.content || '').trim();
+    return { ok: true, provider: providerName, model: p.model, messages: messages.length, total_chars: totalChars,
+      approx_tokens: Math.round(totalChars / 3), latency_ms: latency, recall: out.includes(needle), reply: out.slice(0, 120),
+      usage: j.usage || null };
+  } catch (e: any) {
+    return { ok: false, provider: providerName, model: p.model, messages: messages.length, total_chars: totalChars,
+      latency_ms: Date.now() - started, error: e.name + ': ' + e.message };
+  }
+}
+
 async function aiReply(env: Env, psid: string, text: string, state: ConversationState) {
     let acceptedInfo='';
   try{ if(env.DB){ const a=await env.DB.prepare("SELECT p.name,p.address,p.area,p.upazila,p.district,p.experience FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE c.psid=? AND r.status='accepted' ORDER BY mt.mobile_released_at DESC LIMIT 1").bind(psid).first(); if(a) acceptedInfo='গৃহীত প্রোভাইডারের তথ্য (শুধু প্রযোজ্য হলে ব্যবহার করো): নাম '+a.name+', ঠিকানা '+[a.address,a.area,a.upazila,a.district].filter(Boolean).join(', ')+(a.experience?', অভিজ্ঞতা '+a.experience:''); } }catch{}
@@ -1255,6 +1294,16 @@ export default {
       await appendSession(env, psid, role, text, body?.summary_note ? String(body.summary_note) : undefined);
       if (role === 'user' && env.STATE) await env.STATE.put('lastin:' + psid, String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
       return Response.json({ ok: true });
+    }
+
+    if (url.pathname === '/admin/model-context-test' && req.method === 'POST') {
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      let body; try { body = await req.json(); } catch { return Response.json({ ok: false, error: 'Bad JSON' }, { status: 400 }); }
+      const result = await modelContextTest(env, String(body?.provider || ''),
+        Math.min(500, Math.max(0, Number(body?.messages || 10))),
+        Math.min(5000, Math.max(50, Number(body?.chars_per_message || 200))));
+      return Response.json(result);
     }
     if (url.pathname === '/admin/counts' && req.method === 'GET') {
       const auth = req.headers.get('authorization') || '';
