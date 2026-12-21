@@ -96,8 +96,7 @@ let fbRestrictionLoadPromise: Promise<void> | null = null;
 // caller re-checks the cooldown flag after the first sets it: exactly
 // one Graph attempt, the rest gated with zero Graph calls.
 let fbGraphChain: Promise<unknown> = Promise.resolve();
-// One message = one reply, sent one by one (Ira 2026-12-21 correction):
-// every outbound Messenger message (reply, waiting, fallback, proactive)
+// Outbound pacing (kept through queue rollback): every outbound Messenger message (reply, waiting, fallback, proactive)
 // goes through the serialized Graph lock AND a global pacing gap, so a
 // burst of inbound messages can never become a burst of outbound sends
 // to Facebook. Sender actions (typing/mark_seen) are already deduped.
@@ -379,8 +378,8 @@ async function ensureFeatures(env: Env) {
     ['ai_retry', 'turn_key TEXT'],
   ];
   for (const [t, c] of alters) { try { await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${c}`).run(); } catch {} }
-  // One pending retry per inbound turn (one message = one reply): duplicate
-  // retry scheduling for the same turn can never create a second reply.
+  // One pending retry per queue batch turn: duplicate retry scheduling
+  // for the same batch can never create a second reply.
   try { await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS ai_retry_pending_turn ON ai_retry(psid,turn_key) WHERE status='pending' AND turn_key IS NOT NULL").run(); } catch {}
   for (const [id, codes] of Object.entries(CATEGORY_PLACES)) {
     for (let i = 0; i < codes.length; i++) {
@@ -1415,13 +1414,10 @@ const NON_TEXT_REPLY = 'টেক্সট ছাড়া অন্য কোন�
 // is fail-logged and retried. A real/deterministic reply sent in the
 // window suppresses it (lastMessageSentAt check).
 interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; text?: string; stage: number; stopped: boolean; stoppedReason?: string; turns: Map<string, string>; }
-// ONE waiting sequence per user at a time (Ira 2026-12-21 one message =
-// one reply): a burst of inbound messages shares a single waiting
-// sequence instead of one timer per fragment. Each inbound turn is
-// tracked separately and completed only when ITS reply is delivered;
-// the sequence stops when no turn is left waiting. Waiting messages are
-// part of the reply sequence Ira ordered earlier (every 15s), they are
-// not extra final replies.
+// ONE waiting sequence per user at a time: a coalesced queue burst
+// shares a single waiting sequence instead of one timer per fragment.
+// Each inbound fragment is tracked and completed when its batch reply
+// is delivered; the sequence stops when no turn is left waiting.
 const waitingGuards = new Map<string, WaitingGuard>();
 function waitingAfterMs(env: Env) {
   const v = Number((env as any).WAITING_AFTER_MS);
@@ -1481,11 +1477,14 @@ function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now(), text
     await failLog(env, 'waiting_send', { psid, status: sent?.status || 0, error: 'waiting send failed attempt ' + guard.attempts });
     if ((sent as any)?.restricted) {
       // Restricted: stop sequence, NO extra attempts (worsens it). Queue
-      // one retry per waiting inbound turn for after the cooldown and
-      // SMS-fallback if important + mobile known.
+      // ONE retry for the whole coalesced burst (joined text, first
+      // turn key so the batch handler dedupes against it) for after
+      // the cooldown, and SMS-fallback if important + mobile known.
       guard.stopped = true; guard.stoppedReason = 'restricted';
-      for (const [turnKey, turnText] of guard.turns) {
-        try { await scheduleAiRetry(env, psid, turnText, { nextAt: fbCooldownUntil(psid), turnKey }); } catch {}
+      const turnEntries = [...guard.turns.entries()];
+      if (turnEntries.length) {
+        try { await scheduleAiRetry(env, psid, turnEntries.map(([, t]) => t).filter(Boolean).join('\n'),
+          { nextAt: fbCooldownUntil(psid), turnKey: turnEntries[0][0] }); } catch {}
       }
       try { await maybeSmsFallback(env, psid, guard.text || ''); } catch {}
       return;
@@ -1506,25 +1505,65 @@ async function scheduleAiRetry(env: Env, psid: string, text: string, opts?: { ne
   await ensureFeatures(env);
   // During a Messenger restriction the retry must wait out the cooldown.
   const nextAt = Math.max(opts?.nextAt || 0, fbCooldownUntil(psid), Date.now() + 20 * 60 * 1000);
-  // One pending retry per inbound turn: identical texts from different
-  // messages are different turns and each still gets its own reply.
-  const dup = opts?.turnKey
-    ? await env.DB.prepare("SELECT id,next_at FROM ai_retry WHERE psid=? AND turn_key=? AND status='pending' LIMIT 1").bind(psid, opts.turnKey).first()
-    : await env.DB.prepare("SELECT id,next_at FROM ai_retry WHERE psid=? AND text=? AND status='pending' LIMIT 1").bind(psid, text).first();
-  if (dup) {
-    if (Number(dup.next_at) < nextAt)
-      await env.DB.prepare('UPDATE ai_retry SET next_at=? WHERE id=?').bind(nextAt, dup.id).run();
-    return dup.id;
+  // Ira 2026-12-21: "Do one reply for all queued message" — ALL queued
+  // messages for the same user merge into ONE pending retry row and
+  // ONE reply after cooldown/retry, never one-by-one stale replies.
+  // New text appends to the existing pending row (joined user
+  // messages, regenerated as a single context-complete reply at retry
+  // time); identical/already-included text is not duplicated.
+  const existing = await env.DB.prepare(
+    "SELECT id,text,next_at,attempts FROM ai_retry WHERE psid=? AND status='pending' ORDER BY id LIMIT 1")
+    .bind(psid).first();
+  if (existing) {
+    const cur = String(existing.text || '');
+    const merged = !text || cur === text || cur.split('\n').includes(text)
+      ? cur : (cur ? cur + '\n' + text : text);
+    // Keep the earlier due time (but never inside restriction cooldown).
+    const due = Math.max(Math.min(Number(existing.next_at) || nextAt, nextAt), fbCooldownUntil(psid));
+    await env.DB.prepare('UPDATE ai_retry SET text=?,next_at=? WHERE id=?')
+      .bind(merged, due, existing.id).run();
+    return existing.id;
   }
   const r = await env.DB.prepare("INSERT OR IGNORE INTO ai_retry(psid,text,attempts,next_at,status,created_at,turn_key) VALUES (?,?,0,?,'pending',?,?)")
     .bind(psid, text, nextAt, new Date().toISOString(), opts?.turnKey || null).run();
-  return r.meta && r.meta.last_row_id;
+  if (r.meta && r.meta.last_row_id) return r.meta.last_row_id;
+  // Insert ignored (turn_key race): merge into the row that won.
+  const raced = await env.DB.prepare(
+    "SELECT id FROM ai_retry WHERE psid=? AND status='pending' ORDER BY id LIMIT 1").bind(psid).first();
+  return raced && raced.id;
 }
 async function processAiRetries(env: Env, nowMs = Date.now()) {
   if (!env.DB) return 0;
   await ensureFeatures(env);
-  const rows = (await env.DB.prepare("SELECT * FROM ai_retry WHERE status='pending' AND next_at<=? ORDER BY id LIMIT 20")
+  const dueRows = (await env.DB.prepare("SELECT * FROM ai_retry WHERE status='pending' AND next_at<=? ORDER BY id LIMIT 20")
     .bind(nowMs).all()).results || [];
+  // Ira 2026-12-21: one reply for ALL queued messages per user. Legacy
+  // multiple pending rows for a psid (pre-merge deploys) coalesce here:
+  // every pending row for that user (due or not) joins into the oldest
+  // row's text, the rest are marked superseded without sending, and a
+  // single regenerated reply is sent. Different users stay separate.
+  const rows: any[] = [];
+  const seenPsid = new Set<string>();
+  for (const due of dueRows) {
+    if (seenPsid.has(due.psid)) continue;
+    seenPsid.add(due.psid);
+    const all = (await env.DB.prepare(
+      "SELECT * FROM ai_retry WHERE psid=? AND status='pending' ORDER BY id").bind(due.psid).all()).results || [due];
+    if (all.length > 1) {
+      const survivor = all[0];
+      const parts: string[] = [];
+      for (const r of all) for (const part of String(r.text || '').split('\n'))
+        if (part && !parts.includes(part)) parts.push(part);
+      survivor.text = parts.join('\n');
+      survivor.attempts = Math.max(...all.map(r => Number(r.attempts) || 0));
+      survivor.send_attempts = Math.max(...all.map(r => Number(r.send_attempts) || 0));
+      await env.DB.prepare('UPDATE ai_retry SET text=?,attempts=?,send_attempts=? WHERE id=?')
+        .bind(survivor.text, survivor.attempts, survivor.send_attempts, survivor.id).run();
+      for (const r of all.slice(1))
+        await env.DB.prepare("UPDATE ai_retry SET status='superseded' WHERE id=?").bind(r.id).run();
+      rows.push(survivor);
+    } else rows.push(due);
+  }
   let n = 0;
   // Send failure must never mark a reply/fallback delivered: keep the row
   // pending with backoff (5/10/20 min, no hammering) until it actually
@@ -2099,18 +2138,18 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   finally { clearInterval(typingTimer); completeWaitingTurn(psid, turn); if ((lastMessageSentAt.get(psid) || 0) < handlerStartedAt) await senderAction(env, psid, 'typing_off'); }
 }
 
-// --- One message = one reply, one by one (Ira 2026-12-21) ---
-// "one message equal one reply no Q needed": the old 2s-quiet/max-8s
-// debounce that merged a burst into one combined turn is REMOVED.
-// Processing starts immediately. Each inbound message is stored as its
-// own work row (restart safety + duplicate-mid guard only, no waiting,
-// no merging) and handled strictly one by one in arrival order per
-// user under the per-user lock: 4 messages = 4 replies, sequential.
-// Messages arriving while the AI is busy wait as separate rows and each
-// produces its own reply. Outbound sends are additionally serialized
-// and paced globally (withFbGraphLock + paceOutbound) so replies never
-// burst to Facebook. ai_retry (failed-send storage) is separate and
-// unchanged in purpose.
+// --- Queue system (Ira 2026-12-21 rollback: "rollback to queue
+// system, may be i was wrong") ---
+// Restores pre-962d108 behavior: text messages arriving in a burst are
+// held 2 seconds quiet (max 8 seconds hold under continuous messages)
+// and coalesced/joined into ONE AI turn/reply. Messages spaced more
+// than 2s apart, or beyond the 8s span, form separate batches/replies.
+// Non-text (like/emoji/audio/video/pdf/photo) is never merged into a
+// text batch: it keeps its own reply (AI dynamic, exact fallback at
+// 15s) in arrival order. Duplicate-mid guard, per-user lock, outbound
+// serialization + pacing and restriction cooldown are unchanged.
+const QUEUE_QUIET_MS = 2000;      // burst coalescing quiet window
+const QUEUE_MAX_WAIT_MS = 8000;   // max hold from first message of a burst
 const QUEUE_LOCK_MS = 60000;      // lock expiry; heartbeat extends it
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -2150,29 +2189,68 @@ async function processQueue(env: Env, psid: string) {
       .bind(Date.now() + QUEUE_LOCK_MS, psid, owner).run().catch(() => {});
   }, 20000);
   let batchFailed = false;
+  const pendingRows = async () => (await env.DB.prepare(
+    "SELECT id, mid, text, created_at FROM msg_queue WHERE psid=? AND status='pending' ORDER BY COALESCE(seq, created_at*1000), id LIMIT 100")
+    .bind(psid).all()).results || [];
   try {
-    // Recover rows a crashed processor left mid-message.
+    // Recover rows a crashed processor left mid-batch.
     await env.DB.prepare("UPDATE msg_queue SET status='pending' WHERE psid=? AND status='processing'").bind(psid).run();
     for (;;) {
-      // ONE message at a time, oldest first, immediately. No debounce,
-      // no merging: this message gets exactly its own reply.
-      const row = await env.DB.prepare(
-        "SELECT id, mid, text, created_at FROM msg_queue WHERE psid=? AND status='pending' ORDER BY COALESCE(seq, created_at*1000), id LIMIT 1").bind(psid).first();
-      if (!row) break;
-      await env.DB.prepare("UPDATE msg_queue SET status='processing' WHERE id=?").bind(row.id).run();
-      try {
-        if (String(row.text).startsWith(NON_TEXT_MARKER)) {
-          await handleNonTextInbound(env, psid, String(row.text).slice(NON_TEXT_MARKER.length) || 'attachment', row.mid || undefined);
-        } else {
-          await handleTextAI(env, psid, row.text, Number(row.created_at) || Date.now(), row.mid || undefined);
+      let rows = await pendingRows();
+      if (!rows.length) break;
+      const first = rows[0];
+      let batch: any[];
+      if (String(first.text).startsWith(NON_TEXT_MARKER)) {
+        batch = [first]; // non-text: own reply, never coalesced
+      } else {
+        // Debounce: wait until 2s quiet after the last burst fragment,
+        // but never hold past 8s from the first fragment. A non-text
+        // row, a >2s gap, or exceeding the 8s span ends the batch.
+        for (;;) {
+          rows = await pendingRows();
+          if (!rows.length || rows[0].id !== first.id) break;
+          batch = [rows[0]];
+          let bounded = false;
+          for (let i = 1; i < rows.length; i++) {
+            const r = rows[i], prev = rows[i - 1];
+            if (String(r.text).startsWith(NON_TEXT_MARKER)) { bounded = true; break; }
+            if (Number(r.created_at) - Number(prev.created_at) > QUEUE_QUIET_MS) { bounded = true; break; }
+            if (Number(r.created_at) - Number(first.created_at) > QUEUE_MAX_WAIT_MS) { bounded = true; break; }
+            batch.push(r);
+          }
+          if (bounded) break;
+          const lastAt = Number(batch[batch.length - 1].created_at) || Date.now();
+          const flushAt = Math.min(lastAt + QUEUE_QUIET_MS,
+            (Number(first.created_at) || Date.now()) + QUEUE_MAX_WAIT_MS);
+          const waitMs = flushAt - Date.now();
+          if (waitMs <= 0) break;
+          await sleep(Math.min(waitMs, 100)); // poll for new fragments
         }
-        // Keep the row as 'done' (7-day retention) so a duplicate webhook
+        batch = batch!;
+        if (!batch.length) continue;
+      }
+      for (const row of batch)
+        await env.DB.prepare("UPDATE msg_queue SET status='processing' WHERE id=?").bind(row.id).run();
+      try {
+        if (String(batch[0].text).startsWith(NON_TEXT_MARKER)) {
+          await handleNonTextInbound(env, psid,
+            String(batch[0].text).slice(NON_TEXT_MARKER.length) || 'attachment', batch[0].mid || undefined);
+        } else {
+          // Coalesced burst = one joined AI turn, one reply.
+          const joined = batch.map(r => r.text).join('\n');
+          await handleTextAI(env, psid, joined, Number(batch[0].created_at) || Date.now(), batch[0].mid || undefined);
+        }
+        // Keep rows as 'done' (7-day retention) so a duplicate webhook
         // delivery of the same mid can never produce a second reply.
-        await env.DB.prepare("UPDATE msg_queue SET status='done' WHERE id=?").bind(row.id).run();
+        for (const row of batch) {
+          await env.DB.prepare("UPDATE msg_queue SET status='done' WHERE id=?").bind(row.id).run();
+          if (row.mid) completeWaitingTurn(psid, row.mid);
+        }
       } catch (e: any) {
-        await failLog(env,'queue_message',{psid,error:e.message,msg_len:String(row.text||'').length});
-        await env.DB.prepare("UPDATE msg_queue SET status='pending' WHERE id=?").bind(row.id).run();
-        batchFailed = true; break; // do not spin/reorder; next message/schedule retries this one first
+        await failLog(env,'queue_message',{psid,error:e.message,msg_len:batch.map(r => String(r.text||'').length).reduce((a,b)=>a+b,0)});
+        for (const row of batch)
+          await env.DB.prepare("UPDATE msg_queue SET status='pending' WHERE id=?").bind(row.id).run();
+        batchFailed = true; break; // do not spin/reorder; next message/schedule retries this batch first
       }
     }
   } finally {
@@ -2199,10 +2277,9 @@ async function handleNonTextInbound(env: Env, psid: string, kind = 'attachment',
   const receivedAt = Date.now();
   if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
   await appendSession(env, psid, 'user', '[' + kind + ' পাঠিয়েছেন, লেখা নেই]');
-  // One message = one reply (Ira 2026-12-21): like-button/sticker/photo
-  // each get their own reply, one by one in order via the same per-user
-  // sequential path as text. No burst dedupe, no merging. Outbound
-  // pacing/serialization prevents a Facebook send burst.
+  // Like-button/sticker/photo each get their own reply in arrival
+  // order via the same per-user sequential path; never merged into a
+  // text batch. Outbound pacing/serialization prevents a send burst.
   await senderAction(env, psid, 'mark_seen').catch(() => {});
   let history: any[] = [], summary = '', session = null;
   if (env.STATE) {
@@ -2239,7 +2316,7 @@ async function enqueueNonText(env: Env, psid: string, kind: string, mid: string)
   await ensureQueue(env);
   const ins = await env.DB.prepare("INSERT OR IGNORE INTO msg_queue(psid,mid,text,created_at,status,seq) VALUES (?,?,?,?,'pending',?)")
     .bind(psid, turnKey, NON_TEXT_MARKER + kind, receivedAt, seq).run();
-  if (!ins.meta || !ins.meta.changes) return; // duplicate delivery: one reply only
+  if (!ins.meta || !ins.meta.changes) return; // duplicate delivery: no second reply
   await processQueue(env, psid);
 }
 async function enqueueText(env: Env, psid: string, text: string, mid: string) {
@@ -2256,8 +2333,8 @@ async function enqueueText(env: Env, psid: string, text: string, mid: string) {
   const ins = await env.DB.prepare("INSERT OR IGNORE INTO msg_queue(psid,mid,text,created_at,status,seq) VALUES (?,?,?,?,'pending',?)")
     .bind(psid, turnKey, clean, receivedAt, seq).run();
   if (!ins.meta || !ins.meta.changes) {
-    // Duplicate webhook delivery of the same message: already handled or
-    // in progress. One message = one reply, so no second processing.
+    // Duplicate webhook delivery of the same message: already handled
+    // or in progress, so no second processing/reply.
     completeWaitingTurn(psid, turnKey);
     return;
   }
@@ -2358,7 +2435,7 @@ async function cleanupRetention(env: Env) {
   const day = 24 * 60 * 60 * 1000;
   try {
     const a = await env.DB.prepare('DELETE FROM fail_logs WHERE at < ?').bind(iso(now - 30 * day)).run();
-    const b = await env.DB.prepare("DELETE FROM ai_retry WHERE status IN ('done','expired','fallback') AND created_at < ?").bind(iso(now - 7 * day)).run();
+    const b = await env.DB.prepare("DELETE FROM ai_retry WHERE status IN ('done','expired','fallback','superseded') AND created_at < ?").bind(iso(now - 7 * day)).run();
     const c = await env.DB.prepare('DELETE FROM msg_queue WHERE created_at < ?').bind(now - 7 * day).run().catch(() => null);
     console.log('retention cleanup fail_logs', a?.meta?.changes ?? 0, 'ai_retry', b?.meta?.changes ?? 0, 'msg_queue', c?.meta?.changes ?? 0);
     if (env.STATE) await env.STATE.put('cleanup:retention:last', String(now), { expirationTtl: 7 * 24 * 60 * 60 });
