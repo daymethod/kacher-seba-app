@@ -30,6 +30,8 @@ export interface Env {
   SYNC_TOKEN?: string;
   EMAIL_API_URL?: string;
   EMAIL_API_KEY?: string;
+  WAITING_AFTER_MS?: string | number; // test override only; production unset = 15000
+  PAGE_ID?: string;
 }
 export interface ChatMessage {
   role: string;
@@ -347,6 +349,266 @@ async function mobileForPsid(env: Env, psid: string): Promise<string | null> {
   }
   return null;
 }
+// ---- AI-callable data functions (Ira 2026-12-21) ----
+// Deterministic code; AI chooses via tool calling. Always keyed by the
+// caller's own psid — no arbitrary lookup. Mobiles masked (last 3) except
+// customer mobile to an ACCEPTED provider (existing rule); provider mobile
+// is NEVER returned to a customer.
+const PAGE_ID = '1542258885636299';
+function maskMobile(m: unknown): string | null {
+  const d = String(m || '').replace(/\D/g, '');
+  return d ? '***' + d.slice(-3) : null;
+}
+async function getRegistrationData(env: Env, psid: string): Promise<Row> {
+  if (!env.DB || !psid) return { found: false };
+  await ensureFeatures(env);
+  const out: Row = { found: false, provider: null, customer: null };
+  try {
+    const prov = await env.DB.prepare(
+      'SELECT id,name,mobile,address,district,upazila,area,service_area,experience,note,service_type,mobile_confirmed,status,created_at,updated_at FROM providers WHERE psid=? ORDER BY id DESC LIMIT 1'
+    ).bind(psid).first();
+    if (prov) {
+      const cats = (await env.DB.prepare(
+        `SELECT c.name_bn,pc.service_type,pc.employment_status,pc.places,pc.places_known,pc.district
+         FROM provider_categories pc JOIN categories c ON c.id=pc.category_id WHERE pc.provider_id=?`
+      ).bind(prov.id).all()).results || [];
+      const missing: string[] = [];
+      if (!cats.length) missing.push('service/category');
+      if (!prov.service_type && !cats.some((c: any) => c.service_type)) missing.push('service_type (job/own_work)');
+      if (!prov.district) missing.push('district');
+      if (!prov.upazila) missing.push('thana');
+      if (!prov.area) missing.push('area/village');
+      if (!prov.service_area) missing.push('service_area');
+      if (!prov.experience) missing.push('experience');
+      if (!Number(prov.mobile_confirmed)) missing.push('mobile OTP verification');
+      out.found = true;
+      out.provider = { name: prov.name, mobile_masked: maskMobile(prov.mobile),
+        mobile_confirmed: Number(prov.mobile_confirmed) === 1, status: prov.status,
+        district: prov.district, thana: prov.upazila, area: prov.area, address: prov.address,
+        service_area: prov.service_area, experience: prov.experience, note: prov.note,
+        service_type: prov.service_type,
+        categories: cats.map((c: any) => ({ service: c.name_bn, service_type: c.service_type,
+          employment_status: c.employment_status, district: c.district,
+          places: parsePlaces(c.places).map(x => PLACE_BN[x] || x), places_known: !!Number(c.places_known) })),
+        missing_fields: missing, registered_at: prov.created_at, updated_at: prov.updated_at };
+    }
+    const cust = await env.DB.prepare(
+      'SELECT id,name,mobile,address,district,upazila,area,note,created_at,updated_at FROM customers WHERE psid=? ORDER BY id DESC LIMIT 1'
+    ).bind(psid).first();
+    if (cust) {
+      const missing: string[] = [];
+      if (!cust.district) missing.push('district');
+      if (!cust.upazila) missing.push('thana');
+      if (!cust.area) missing.push('area/village');
+      out.found = true;
+      out.customer = { name: cust.name, mobile_masked: maskMobile(cust.mobile),
+        district: cust.district, thana: cust.upazila, area: cust.area, address: cust.address,
+        note: cust.note, missing_fields: missing,
+        registered_at: cust.created_at, updated_at: cust.updated_at };
+    }
+  } catch (e: any) { out.error = 'registration lookup failed'; await failLog(env, 'tool_registration', { psid, error: e.message }); }
+  return out;
+}
+async function getOrderData(env: Env, psid: string): Promise<Row> {
+  if (!env.DB || !psid) return { found: false, orders: [] };
+  await ensureFeatures(env); await ensureMatches(env);
+  try {
+    const rows = (await env.DB.prepare(
+      `SELECT r.id,r.district,r.details,r.preferred_time,r.urgency,r.status,r.created_at,r.updated_at,
+              r.place,r.place_actual,r.service_type,c.name_bn AS service,c2.upazila AS thana,c2.area
+       FROM requests r JOIN customers c2 ON c2.id=r.customer_id
+       LEFT JOIN categories c ON c.id=r.category_id
+       WHERE c2.psid=? ORDER BY r.id DESC LIMIT 10`).bind(psid).all()).results || [];
+    const orders = [];
+    for (const r of rows) {
+      const accepted = r.status === 'accepted' || r.status === 'filled' || r.status === 'done';
+      let provider: Row | null = null;
+      if (accepted) {
+        const m = await env.DB.prepare(
+          `SELECT p.name,p.address,p.area,p.upazila,p.district,mt.salary_provider,mt.salary_customer
+           FROM matches mt JOIN providers p ON p.id=mt.provider_id
+           WHERE mt.request_id=? AND mt.mobile_released_at IS NOT NULL ORDER BY mt.id DESC LIMIT 1`
+        ).bind(r.id).first();
+        // Provider name/address only after acceptance; mobile never.
+        if (m) provider = { name: m.name, address: [m.address, m.area, m.upazila, m.district].filter(Boolean).join(', '),
+          salary_provider: m.salary_provider || null, salary_customer: m.salary_customer || null };
+      }
+      orders.push({ order_id: r.id, service: r.service, service_type: r.service_type,
+        district: r.district, thana: r.thana, area: r.area, details: r.details,
+        place: r.place ? (PLACE_BN[r.place] || r.place) : null,
+        place_actual: r.place_actual ? (PLACE_BN[r.place_actual] || r.place_actual) : null,
+        urgency: r.urgency, preferred_time: r.preferred_time, status: r.status,
+        created_at: r.created_at, updated_at: r.updated_at, accepted_provider: provider });
+    }
+    return { found: orders.length > 0, orders };
+  } catch (e: any) { await failLog(env, 'tool_order', { psid, error: e.message }); return { found: false, orders: [], error: 'order lookup failed' }; }
+}
+async function getTaskData(env: Env, psid: string): Promise<Row> {
+  if (!env.DB || !psid) return { found: false, tasks: [] };
+  await ensureFeatures(env); await ensureMatches(env);
+  try {
+    const rows = (await env.DB.prepare(
+      `SELECT mt.id,mt.informed_at,mt.provider_response,mt.mobile_released_at,
+              mt.provider_called_at,mt.customer_confirmed_call_at,mt.call_conflict,
+              mt.job_provider_yes,mt.job_customer_yes,mt.salary_provider,mt.salary_customer,
+              r.id AS request_id,r.district,r.details,r.urgency,r.status AS request_status,
+              r.place,r.place_actual,r.service_type,c.name_bn AS service,
+              cu.name AS customer_name,cu.address AS customer_address,cu.upazila AS thana,cu.area,cu.mobile AS customer_mobile
+       FROM matches mt JOIN providers p ON p.id=mt.provider_id
+       JOIN requests r ON r.id=mt.request_id JOIN customers cu ON cu.id=r.customer_id
+       LEFT JOIN categories c ON c.id=r.category_id
+       WHERE p.psid=? ORDER BY mt.id DESC LIMIT 10`).bind(psid).all()).results || [];
+    const tasks = rows.map((r: any) => {
+      const accepted = !!r.mobile_released_at;
+      return { task_id: r.id, request_id: r.request_id, service: r.service,
+        service_type: r.service_type, district: r.district, thana: r.thana, area: r.area,
+        customer_name: r.customer_name, customer_address: r.customer_address,
+        // Customer mobile only after this provider accepted (existing rule).
+        customer_mobile: accepted ? r.customer_mobile : null,
+        details: r.details, urgency: r.urgency, request_status: r.request_status,
+        informed_at: r.informed_at, provider_response: r.provider_response,
+        accepted, provider_called: !!r.provider_called_at,
+        customer_confirmed_call: !!r.customer_confirmed_call_at,
+        call_conflict: !!Number(r.call_conflict || 0),
+        got_job: Number(r.job_provider_yes || 0) === 1 && Number(r.job_customer_yes || 0) === 1,
+        salary_provider: r.salary_provider || null, salary_customer: r.salary_customer || null,
+        place: r.place ? (PLACE_BN[r.place] || r.place) : null,
+        place_actual: r.place_actual ? (PLACE_BN[r.place_actual] || r.place_actual) : null };
+    });
+    return { found: tasks.length > 0, tasks };
+  } catch (e: any) { await failLog(env, 'tool_task', { psid, error: e.message }); return { found: false, tasks: [], error: 'task lookup failed' }; }
+}
+// Meta Developers Conversations API (inside app, Page token). Meta returns
+// message DETAILS only for the 20 most recent messages of a conversation;
+// older message details error as deleted. Standard Access may block
+// reading people with no app role — handled gracefully, DB history remains.
+async function metaGraphGet(env: Env, path: string): Promise<Row> {
+  if (!env.PAGE_ACCESS_TOKEN) return { ok: false, status: 0, error: 'page token missing' };
+  try {
+    const res = await fetch(GRAPH + path, { signal: AbortSignal.timeout(15000),
+      headers: { Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN } });
+    const text = await res.text().catch(() => '');
+    let j: any = null; try { j = JSON.parse(text); } catch {}
+    if (!res.ok) return { ok: false, status: res.status, error: (j?.error?.message || text || 'graph error').slice(0, 300),
+      code: j?.error?.code || null, subcode: j?.error?.error_subcode || null };
+    if (!j) return { ok: false, status: res.status, error: 'bad JSON from Meta' };
+    return { ok: true, status: res.status, data: j };
+  } catch (e: any) { return { ok: false, status: 0, error: e.name + ': ' + e.message }; }
+}
+async function fetchMetaConversation(env: Env, psid: string): Promise<Row> {
+  const pageId = (env as any).PAGE_ID || PAGE_ID;
+  const list = await metaGraphGet(env, '/' + pageId + '/conversations?platform=messenger&user_id=' + encodeURIComponent(psid));
+  if (!list.ok) return { ok: false, source: 'meta', status: list.status, error: list.error, code: list.code, messages: [] };
+  const conv = (list.data.data || [])[0];
+  if (!conv) return { ok: true, source: 'meta', messages: [], note: 'no Meta conversation found for this user' };
+  const msgs = await metaGraphGet(env, '/' + conv.id + '?fields=messages.limit(20)');
+  if (!msgs.ok) return { ok: false, source: 'meta', status: msgs.status, error: msgs.error, messages: [] };
+  const ids = ((msgs.data.messages || {}).data || []).slice(0, 20);
+  const out = [];
+  for (const m of ids) {
+    const d = await metaGraphGet(env, '/' + m.id + '?fields=id,created_time,from,to,message');
+    if (d.ok) out.push({ id: d.data.id, created_time: d.data.created_time,
+      from_page: String(d.data.from?.id || '') === String(pageId),
+      from_name: d.data.from?.name || null, text: d.data.message || '' });
+    await sleep(120); // no burst against Graph
+  }
+  return { ok: true, source: 'meta', conversation_id: conv.id,
+    note: 'Meta returns details for only the 20 most recent messages',
+    messages: out.reverse() };
+}
+async function getMessageHistory(env: Env, psid: string): Promise<Row> {
+  let history: any[] = [], summary = '';
+  if (env.STATE) {
+    try { history = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
+    summary = await env.STATE.get('summary:' + psid) || '';
+  }
+  const meta = await fetchMetaConversation(env, psid);
+  return { db_history_last20: history.slice(-20), summary: summary || null,
+    meta: meta.ok ? { ok: true, note: meta.note, messages: meta.messages }
+      : { ok: false, status: meta.status, error: meta.error,
+          note: 'Meta history unavailable (Standard Access/App Review limit or API error); DB history above is authoritative for this app' } };
+}
+const AI_TOOLS = [
+  { type: 'function', function: { name: 'web_search', description: 'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } } },
+  { type: 'function', function: { name: 'get_registration_data', description: 'Fetch this user\'s own registration data from database (provider/customer, categories, places, missing fields). Use when user asks about registration, profile, database record, or what info is saved/missing.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'get_order_data', description: 'Fetch this user\'s own service orders/requests as customer (service, status, place, accepted provider name/address). Use when user asks about their order/request/job hiring status.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'get_task_data', description: 'Fetch this provider\'s tasks/matches (informed/accepted/declined, call status, got job, salary). Use when provider asks about tasks, jobs, work updates.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'get_message_history', description: 'Fetch this user\'s message history: app DB last 20 + summary, plus Meta conversation (20 most recent). Use when user asks what was discussed before.', parameters: { type: 'object', properties: {} } } },
+];
+async function runAiTool(env: Env, psid: string, name: string, args: Row): Promise<string> {
+  try {
+    if (name === 'web_search') return (await webSearch(String(args?.query || ''))) || 'No result';
+    if (name === 'get_registration_data') return JSON.stringify(await getRegistrationData(env, psid));
+    if (name === 'get_order_data') return JSON.stringify(await getOrderData(env, psid));
+    if (name === 'get_task_data') return JSON.stringify(await getTaskData(env, psid));
+    if (name === 'get_message_history') return JSON.stringify(await getMessageHistory(env, psid)).slice(0, 6000);
+    return JSON.stringify({ error: 'unknown tool' });
+  } catch (e: any) { await failLog(env, 'ai_tool', { psid, error: name + ': ' + e.message }); return JSON.stringify({ error: 'tool failed' }); }
+}
+function stripToolMarkup(s: string): string {
+  return String(s || '')
+    .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
+    .replace(/<function=[^>]*>[\s\S]*?<\/function>/gi, '')
+    .replace(/\{"name"\s*:\s*"(get_|web_search)[\s\S]*?\}\s*\}/g, '')
+    .trim();
+}
+// Admin sync: fetch all Page conversations (paginated, capped, rate-limited),
+// import Page/manual replies into AI session, fill missing registration
+// fields from chat-stated info duplicate-checked. SYNC_TOKEN protected.
+async function fetchAllConversations(env: Env, cap = 25): Promise<Row> {
+  const pageId = (env as any).PAGE_ID || PAGE_ID;
+  const limit = Math.min(50, Math.max(1, cap));
+  let url: string | null = '/' + pageId + '/conversations?platform=messenger&fields=id,updated_time,participants&limit=25';
+  let conversations = 0, imported = 0, filled = 0, pages = 0;
+  const errors: string[] = [];
+  while (url && conversations < limit && pages < 5) {
+    pages++;
+    const res: Row = url.startsWith('http')
+      ? await (async () => { try { const r = await fetch(url as string, { signal: AbortSignal.timeout(15000), headers: { Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN } });
+          const j = await r.json().catch(() => null);
+          return r.ok && j ? { ok: true, data: j } : { ok: false, status: r.status, error: (j?.error?.message || 'graph error').slice(0, 200) };
+        } catch (e: any) { return { ok: false, status: 0, error: e.message }; } })()
+      : await metaGraphGet(env, url);
+    if (!res.ok) { errors.push('list ' + res.status + ': ' + res.error); break; }
+    for (const conv of (res.data.data || [])) {
+      if (conversations >= limit) break;
+      conversations++;
+      const parts = ((conv.participants || {}).data || []).filter((x: any) => String(x.id) !== String(pageId));
+      const psid = parts[0]?.id ? String(parts[0].id) : '';
+      if (!psid) continue;
+      const meta = await fetchMetaConversation(env, psid);
+      if (!meta.ok) { errors.push('conv ' + meta.status + ': ' + meta.error); continue; }
+      // Import messages not already in session history (dedupe by text).
+      let hist: any[] = [];
+      try { hist = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
+      const seen = new Set(hist.map((h: any) => h.role + ':' + h.content));
+      const userTexts: string[] = [];
+      for (const m of meta.messages || []) {
+        if (!m.text) continue;
+        const role = m.from_page ? 'assistant' : 'user';
+        if (!m.from_page) userTexts.push(m.text);
+        if (!seen.has(role + ':' + m.text)) { hist.push({ role, content: m.text.slice(0, 2000) }); imported++; }
+      }
+      if (env.STATE) await env.STATE.put('hist:' + psid, JSON.stringify(hist.slice(-20)), { expirationTtl: 60 * 60 * 24 * 365 });
+      // Fill missing provider fields from chat-stated info only.
+      const det = extractKnownFields(userTexts.join('\n'));
+      if (det.experience || det.service_area || det.note) {
+        try {
+          const r = await env.DB.prepare(
+            `UPDATE providers SET experience=COALESCE(experience,?), service_area=COALESCE(service_area,?),
+             note=COALESCE(note,?), updated_at=? WHERE psid=?`
+          ).bind(det.experience || null, det.service_area || null, det.note || null, new Date().toISOString(), psid).run();
+          if (r.meta && r.meta.changes) filled++;
+        } catch (e: any) { errors.push('fill: ' + e.message); }
+      }
+      await sleep(200);
+    }
+    url = res.data.paging?.next || null;
+  }
+  return { ok: errors.length === 0, conversations, imported_messages: imported,
+    providers_filled: filled, pages, errors: errors.slice(0, 5),
+    note: 'Meta details limited to 20 most recent messages per conversation' };
+}
 // Proactive outbound: inside 24h Messenger; outside, never knowingly send
 // untagged Messenger (Meta error 10/2018278, restriction risk) — SMS with
 // fb.me/kacherseba instead, never ask reply to the sender number. Every
@@ -424,8 +686,9 @@ function noteProviderFailure(name: string, status: number, error: string) {
     : 60 * 1000;
   providerCooldownUntil.set(name, Date.now() + ms);
 }
-async function callAI(env: Env, messages: ChatMessage[], budgetMs = 75000) {
-  const deadline = Date.now() + budgetMs;
+// No total model time budget (Ira 2026-12-21): the waiting response
+// covers slow models. Per-provider timeouts still apply.
+async function callAI(env: Env, messages: ChatMessage[], psid?: string) {
   // Ira 2026-12-21 AI chain, sequential (no parallel race, protect quotas):
   // SubQ Savant primary -> Enrai GLM 5.2 -> Z.ai glm-4.5-flash (thinking
   // disabled). Missing key = stage skipped cleanly (fail-logged once here).
@@ -441,27 +704,45 @@ async function callAI(env: Env, messages: ChatMessage[], budgetMs = 75000) {
       modelErrors.push({provider:p.name,model:p.model,stage:'circuit_open',error:'cooldown_skip'});
       await failLog(env,'circuit_open',{provider:p.name,model:p.model,error:'cooldown_skip'}); continue;
     }
-    const remaining = deadline - Date.now();
-    if (remaining < 3000) { modelErrors.push({provider:p.name,model:p.model,stage:'budget_exhausted',error:'message time budget exhausted'}); continue; }
-    const providerTimeout = Math.min(p.timeout, remaining);
-    const msgs = messages.map(m => ({ ...m })); const aiStarted = Date.now();
+    const providerTimeout = p.timeout;
+    const msgs: any[] = messages.map(m => ({ ...m })); const aiStarted = Date.now();
+    // Data tools only for a real user turn (psid known); parse/category/
+    // summary calls get web_search only. Tool loop max 2 rounds, each
+    // fetch inside the provider timeout; waiting guard covers tool time.
+    const tools = psid ? AI_TOOLS : AI_TOOLS.slice(0, 1);
     try {
-      const res = await fetch(p.url, {
-        method: 'POST',
-        signal: AbortSignal.timeout(providerTimeout),
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
-        body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
-      });
-      if (!res.ok) { const errText=(await res.text().catch(()=>'')).slice(0,500); noteProviderFailure(p.name,res.status,errText||'http_error'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_http',status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); continue; }
-      const j = await res.json();
-      const msg=j.choices?.[0]?.message;
-      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=''; try{q=JSON.parse(tc.function.arguments).query||''}catch{} const web=await webSearch(q); msgs.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(Math.max(1000,providerTimeout-(Date.now()-aiStarted))),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages:msgs,...p.extra})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2){providerCooldownUntil.delete(p.name); if(modelErrors.length) await emailModelErrors(env, modelErrors.filter(e=>e.stage!=='circuit_open')); return out2;} }
-      const out = msg?.content?.trim();
+      let out = '';
+      for (let round = 0; round <= 2; round++) {
+        const remaining = providerTimeout - (Date.now() - aiStarted);
+        if (round > 0 && remaining < 1000) break;
+        const res = await fetch(p.url, {
+          method: 'POST',
+          signal: AbortSignal.timeout(Math.max(1000, remaining)),
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
+          body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools }),
+        });
+        if (!res.ok) { const errText=(await res.text().catch(()=>'')).slice(0,500); noteProviderFailure(p.name,res.status,errText||'http_error'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_http',status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); out=''; break; }
+        const j = await res.json();
+        const msg = j.choices?.[0]?.message;
+        if (msg?.tool_calls?.length && round < 2) {
+          msgs.push(msg);
+          for (const tc of msg.tool_calls.slice(0, 3)) {
+            let args: Row = {}; try { args = JSON.parse(tc.function?.arguments || '{}'); } catch {}
+            const result = await runAiTool(env, psid || '', String(tc.function?.name || ''), args);
+            msgs.push({ role: 'tool', tool_call_id: tc.id, content: result });
+          }
+          continue;
+        }
+        out = stripToolMarkup(String(msg?.content || ''));
+        break;
+      }
       if (out) { providerCooldownUntil.delete(p.name); const em=modelErrors.filter(e=>e.stage!=='circuit_open'); if (em.length) await emailModelErrors(env, em); return out; }
-      noteProviderFailure(p.name,0,'empty_response'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_empty',error:'empty_response'}); await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
+      if (!modelErrors.some(e => e.provider === p.name && e.stage === 'ai_http')) {
+        noteProviderFailure(p.name,0,'empty_response'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_empty',error:'empty_response'}); await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
+      }
     } catch (e: any) { noteProviderFailure(p.name,0,e.name+': '+e.message); modelErrors.push({provider:p.name,model:p.model,stage:'ai_fail',error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); }
   }
-  const emFinal=modelErrors.filter(e=>e.stage!=='circuit_open'&&e.stage!=='budget_exhausted'); if (emFinal.length) await emailModelErrors(env, emFinal);
+  const emFinal=modelErrors.filter(e=>e.stage!=='circuit_open'); if (emFinal.length) await emailModelErrors(env, emFinal);
   return null;
 }
 function stripMarkdown(s: unknown){return String(s||'').replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 $2').replace(/```[\s\S]*?```/g,m=>m.replace(/```\w*/g,'')).replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1').replace(/^#{1,6}\s+/gm,'').replace(/[*#`|]/g,'');}
@@ -520,8 +801,8 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
   ];
-  const out = await callAI(env, messages);
-  return out ? guardVerifiedOtpReply(out, verified) : out;
+  const out = await callAI(env, messages, psid);
+  return out ? guardVerifiedOtpReply(stripToolMarkup(out), verified) : out;
 }
 const PRIVACY = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>কাছের সেবা — Privacy Policy</title></head><body><h1>Privacy Policy</h1><p>কাছের সেবা (Kacher Seba) is a local service-matching service in Bangladesh. When you message our Facebook Page, we collect the information you choose to share with us in Messenger, such as your name, mobile number, district, area, address, and the service you provide or need. We use this information only to register you as a service provider or customer, to match customers with nearby providers, and to contact you about relevant work or service updates. We do not sell your personal information. We share a provider's details with a customer only as needed to arrange a service, and we share a customer's job details with a provider only as needed for that job. We keep your information while your registration is active. You can ask us to correct or delete your information at any time by messaging our Facebook Page. For privacy questions, contact us through our Facebook Page: https://www.facebook.com/kacherseba</p></body></html>`;
 const DELETION = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>কাছের সেবা — Data Deletion</title></head><body><h1>Data Deletion Instructions</h1><p>To delete your information from কাছের সেবা, message our Facebook Page in Messenger and write "আমার তথ্য মুছে দিন" (delete my information), with the mobile number you registered with. We will delete your provider/customer record and confirm in Messenger. You may also ask us to correct your information or stop job notifications the same way.</p></body></html>`;
@@ -844,6 +1125,43 @@ const WAITING_MSGS = ['I have received your message. Please wait a moment ...', 
 const WAITING_MSG = WAITING_MSGS[0];
 const WAITING_AFTER_MS = 15000; // strict code timer: waiting message if AI reply not ready in 15s
 const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন — আপনি সেবা দিবেন নাকি সেবা নিবেন, আর কোন সেবা দরকার বা দেন, তা জানালেই আমরা সাহায্য করবো।';
+// Waiting guarantee (Ira 2026-12-21): the 15s timer starts at message
+// RECEIPT (enqueue), not inside handleTextAI before aiReply. It covers
+// queue-lock wait, deterministic handlers, summary, aiReply and
+// parse/category. If no successful outbound reached the user within 15s
+// of their message, WAITING_MSG is sent once for that turn; send failure
+// is fail-logged and retried. A real/deterministic reply sent in the
+// window suppresses it (lastMessageSentAt check).
+interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; }
+const waitingGuards = new Map<string, WaitingGuard[]>();
+function waitingAfterMs(env: Env) {
+  const v = Number((env as any).WAITING_AFTER_MS);
+  return v > 0 ? v : WAITING_AFTER_MS;
+}
+function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now()): WaitingGuard {
+  const existing = (waitingGuards.get(psid) || []).find(g => g.receivedAt === receivedAt);
+  if (existing) return existing;
+  const guard: WaitingGuard = { psid, receivedAt, waitingSent: false, attempts: 0, timer: null };
+  const list = waitingGuards.get(psid) || []; list.push(guard); waitingGuards.set(psid, list);
+  const fire = async () => {
+    if ((lastMessageSentAt.get(psid) || 0) >= receivedAt) { guard.waitingSent = guard.waitingSent || false; return; }
+    guard.attempts++;
+    const sent = await send(env, psid, WAITING_MSG);
+    if (sent && sent.ok) {
+      guard.waitingSent = true;
+      try { await appendSession(env, psid, 'assistant', WAITING_MSG); } catch {}
+      return;
+    }
+    await failLog(env, 'waiting_send', { psid, status: sent?.status || 0, error: 'waiting send failed attempt ' + guard.attempts });
+    if (guard.attempts < 3) guard.timer = setTimeout(fire, guard.attempts * Math.min(5000, waitingAfterMs(env)));
+  };
+  guard.timer = setTimeout(fire, Math.max(0, waitingAfterMs(env) - (Date.now() - receivedAt)));
+  if (guard.timer && guard.timer.unref) guard.timer.unref();
+  return guard;
+}
+function waitingGuardFor(env: Env, psid: string, receivedAt: number): WaitingGuard {
+  return startWaitingGuard(env, psid, receivedAt);
+}
 async function scheduleAiRetry(env: Env, psid: string, text: string) {
   await ensureFeatures(env);
   const dup = await env.DB.prepare("SELECT id FROM ai_retry WHERE psid=? AND text=? AND status='pending' LIMIT 1").bind(psid, text).first();
@@ -1097,7 +1415,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI };
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, runAiTool, stripToolMarkup };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -1241,9 +1559,11 @@ async function handleCancelRequest(env: Env, psid: string, text: string){
   return false;
 }
 
-async function handleTextAI(env: Env, psid: string, textRaw: string) {
+async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt = Date.now()) {
   const text = String(textRaw || '').trim();
   if (!text) return;
+  // Waiting timer from receipt (enqueue already started it; reuse).
+  const guard = waitingGuardFor(env, psid, receivedAt);
   await senderAction(env, psid, 'mark_seen');
   await senderAction(env, psid, 'typing_on');
   // Ira: typing indicator must not stop before AI reply — refresh it until reply sent.
@@ -1251,16 +1571,23 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
   const handlerStartedAt = Date.now();
   let replySent = false;
   try {
-    if (env.STATE) await env.STATE.put('lastin:' + psid, String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
-    if (await handleOtpReply(env, psid, text)) return;
-    if (await handleOtpResend(env, psid, text)) return;
-    if (await handleCancelRequest(env, psid, text)) return;
-    if (await handleSalaryReply(env, psid, text)) return;
-    if (await handleGotJobReply(env, psid, text)) return;
-    if (await handlePlaceActualReply(env, psid, text)) return;
-    if (await handlePlaceAnswer(env, psid, text)) return;
-    if (await handleCallConfirmation(env, psid, text)) return;
-    if (await handleProviderAccept(env, psid, text)) return;
+    if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
+    const deterministic = [handleOtpReply, handleOtpResend, handleCancelRequest, handleSalaryReply,
+      handleGotJobReply, handlePlaceActualReply, handlePlaceAnswer, handleCallConfirmation, handleProviderAccept];
+    for (const handler of deterministic) {
+      if (await handler(env, psid, text)) {
+        replySent = (lastMessageSentAt.get(psid) || 0) >= receivedAt;
+        if (!replySent) {
+          // Handled but its send failed: waiting guard fires at 15s and a
+          // retry row guarantees a later real reply/fallback. Generic text
+          // so an OTP code is never stored in ai_retry.
+          await failLog(env, 'deterministic_send', { psid, error: handler.name + ' handled but no outbound sent' });
+          try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান'); }
+          catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+        }
+        return;
+      }
+    }
     const now = Date.now();
     let session = null; let history = []; let summary = '';
     if (env.STATE) {
@@ -1286,29 +1613,30 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
         { role: 'user', content: (summary ? 'আগের সারসংক্ষেপ: ' + summary + '\n\n' : '') + toSummarize.map(m => m.role + ': ' + m.content).join('\n') },
       ]);
       if (s) { summary = s; history = keep; if (env.STATE) await env.STATE.put('summary:' + psid, summary, { expirationTtl: 60 * 60 * 24 * 365 }); }
-      else history = history.slice(-20);
+      else { history = history.slice(-20);
+        await failLog(env, 'summary_ai', { psid, error: 'summary models failed; continuing to reply' }); }
     }
     session.turns = (session.turns || 0) + 1; session.lastActivity = now;
-    // Strict waiting timer (Ira): if AI reply is not ready in 15 seconds,
-    // code sends the fixed waiting message; AI keeps trying in background.
-    const aiPromise = aiReply(env, psid, text, { history, session, summary });
-    let waitingSent = false;
-    let reply = await Promise.race([aiPromise, new Promise<null>(res => setTimeout(() => res(null), WAITING_AFTER_MS))]);
+    // Waiting guard (started at receipt) sends WAITING_MSG at 15s if no
+    // outbound yet; AI keeps trying with no total time budget (Ira).
+    let reply = await aiReply(env, psid, text, { history, session, summary });
+    let waitingSent = guard.waitingSent;
+    // AI failed on all providers (any stage incl. summary): waiting alone
+    // is not final — schedule retry 20m x3 then FALLBACK_MSG, guaranteed
+    // delivery. Fast failure before 15s: send waiting now, once.
     if (!reply) {
-      const wSent = await send(env, psid, WAITING_MSG);
-      waitingSent = !!(wSent && wSent.ok); replySent = waitingSent;
-      if (!waitingSent) await failLog(env, 'waiting_send', { psid, status: wSent?.status || 0, error: 'waiting send failed' });
-      history.push({ role: 'assistant', content: WAITING_MSG });
-      reply = await aiPromise;
-    }
-    // AI failed on all providers: retry every 20 minutes (max 3) from
-    // scheduled(), then final fallback. No raw error, no duplicate waiting.
-    if (!reply) {
-      reply = WAITING_MSG;
       try { await scheduleAiRetry(env, psid, text); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+      if (!waitingSent && (lastMessageSentAt.get(psid) || 0) < receivedAt) {
+        const wSent = await send(env, psid, WAITING_MSG);
+        waitingSent = !!(wSent && wSent.ok); guard.waitingSent = waitingSent;
+        if (!waitingSent) await failLog(env, 'waiting_send', { psid, status: wSent?.status || 0, error: 'waiting send failed (fast AI failure)' });
+      }
+      reply = WAITING_MSG;
     }
     reply = stripMarkdown(reply);
-    if (!(waitingSent && reply === WAITING_MSG)) history.push({ role: 'assistant', content: reply });
+    if (waitingSent && !(history[history.length - 1] || {}).content?.includes(WAITING_MSG))
+      history.push({ role: 'assistant', content: WAITING_MSG });
+    if (reply !== WAITING_MSG) history.push({ role: 'assistant', content: reply });
     history = history.slice(-20);
     if (env.STATE) {
       await env.STATE.put('hist:' + psid, JSON.stringify(history), { expirationTtl: 60 * 60 * 24 * 365 });
@@ -1395,7 +1723,13 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
         ? 'আপনার এলাকার সেবাদাতাকে জানানো হয়েছে। তিনি কাজটি করতে রাজি হলে আমরা আপনাকে জানাবো।'
         : 'আপনার তথ্য সংরক্ষণ করা হয়েছে। এখনো কোনো সেবাদাতা নিশ্চিত করেননি; উপযুক্ত সেবাদাতা পাওয়া গেলে বা কেউ রাজি হলে আমরা আপনাকে জানাবো।');
     }
-  } catch (e: any) { await failLog(env,'handle_text_ai',{psid,error:e.message,msg_len:text.length}); if (!replySent) { try { await send(env, psid, 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন, আমরা সাহায্য করবো।'); } catch {} } }
+  } catch (e: any) { await failLog(env,'handle_text_ai',{psid,error:e.message,msg_len:text.length});
+    if (!replySent && (lastMessageSentAt.get(psid) || 0) < receivedAt) {
+      const sent = await send(env, psid, FALLBACK_MSG).catch(() => null);
+      if (!(sent && sent.ok)) {
+        try { await scheduleAiRetry(env, psid, text); } catch (e2: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e2.message }); }
+      }
+    } }
   // Sending a message already clears the typing indicator; only spend a
   // typing_off call when this handler sent nothing (error paths).
   finally { clearInterval(typingTimer); if ((lastMessageSentAt.get(psid) || 0) < handlerStartedAt) await senderAction(env, psid, 'typing_off'); }
@@ -1454,7 +1788,7 @@ async function processQueue(env: Env, psid: string) {
       const ids = rows.map(r => r.id);
       await env.DB.prepare(`UPDATE msg_queue SET status='processing' WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
       try {
-        await handleTextAI(env, psid, rows.map(r => r.text).join('\n'));
+        await handleTextAI(env, psid, rows.map(r => r.text).join('\n'), Number(rows[0].created_at) || Date.now());
         await env.DB.prepare(`DELETE FROM msg_queue WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
       } catch (e: any) {
         await failLog(env,'queue_batch',{psid,error:e.message,msg_len:rows.map(r=>r.text).join(' ').length});
@@ -1474,12 +1808,14 @@ async function processQueue(env: Env, psid: string) {
 async function enqueueText(env: Env, psid: string, text: string, mid: string) {
   const clean = String(text || '').trim();
   if (!clean) return;
-  if (!env.DB) { await handleTextAI(env, psid, clean); return; }
+  const receivedAt = Date.now();
+  startWaitingGuard(env, psid, receivedAt); // 15s from receipt, before queue lock
+  if (!env.DB) { await handleTextAI(env, psid, clean, receivedAt); return; }
   await senderAction(env, psid, 'mark_seen').catch(() => {});
   await senderAction(env, psid, 'typing_on').catch(() => {});
   await ensureQueue(env);
   await env.DB.prepare("INSERT OR IGNORE INTO msg_queue(psid,mid,text,created_at,status) VALUES (?,?,?,?,'pending')")
-    .bind(psid, mid || ('gen:' + Date.now() + ':' + Math.random().toString(36).slice(2, 10)), clean, Date.now()).run();
+    .bind(psid, mid || ('gen:' + Date.now() + ':' + Math.random().toString(36).slice(2, 10)), clean, receivedAt).run();
   await processQueue(env, psid);
 }
 
@@ -1597,6 +1933,14 @@ export default {
       if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
       await emailModelErrors(env, [{ provider: 'TEST', model: 'test-model', stage: 'test', status: 0, latency_ms: 0, error: 'Test model error email from কাছের সেবা app. No AI used.' }]);
       return Response.json({ ok: true, email_api_configured: !!env.EMAIL_API_URL });
+    }
+    if (url.pathname === '/admin/sync-conversations' && req.method === 'POST') {
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      if (!env.DB) return Response.json({ ok: false, error: 'DB binding missing' }, { status: 500 });
+      let body: any = {}; try { body = await req.json(); } catch {}
+      const result = await fetchAllConversations(env, Number(body?.cap || 25));
+      return Response.json(result);
     }
     if (url.pathname === '/admin/counts' && req.method === 'GET') {
       const auth = req.headers.get('authorization') || '';
