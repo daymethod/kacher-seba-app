@@ -635,6 +635,7 @@ async function handlePlaceActualReply(env: Env, psid: string, text: string) {
 // ---- AI waiting retries: keep-waiting message, retry every 20 min, max 3 ----
 const WAITING_MSGS = ['I have received your message. Please wait a moment ...', 'Please wait for a while, your reply is being prepared ...', 'Please wait a little longer, we are sending your reply ...'];
 const WAITING_MSG = WAITING_MSGS[0];
+const WAITING_AFTER_MS = 15000; // strict code timer: waiting message if AI reply not ready in 15s
 const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন — আপনি সেবা দিবেন নাকি সেবা নিবেন, আর কোন সেবা দরকার বা দেন, তা জানালেই আমরা সাহায্য করবো।';
 async function scheduleAiRetry(env: Env, psid: string, text: string) {
   await ensureFeatures(env);
@@ -815,7 +816,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, FALLBACK_MSG, callAI };
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -996,22 +997,32 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
       else history = history.slice(-10);
     }
     session.turns = (session.turns || 0) + 1; session.lastActivity = now;
-    let reply = await aiReply(env, psid, text, { history, session, summary });
-    // AI failed on all providers: keep-waiting message now, retry every
-    // 20 minutes (max 3) from scheduled(), then final fallback. No raw error.
+    // Strict waiting timer (Ira): if AI reply is not ready in 15 seconds,
+    // code sends the fixed waiting message; AI keeps trying in background.
+    const aiPromise = aiReply(env, psid, text, { history, session, summary });
+    let waitingSent = false;
+    let reply = await Promise.race([aiPromise, new Promise<null>(res => setTimeout(() => res(null), WAITING_AFTER_MS))]);
+    if (!reply) {
+      await send(env, psid, WAITING_MSG); waitingSent = true; replySent = true;
+      history.push({ role: 'assistant', content: WAITING_MSG });
+      reply = await aiPromise;
+    }
+    // AI failed on all providers: retry every 20 minutes (max 3) from
+    // scheduled(), then final fallback. No raw error, no duplicate waiting.
     if (!reply) {
       reply = WAITING_MSG;
       try { await scheduleAiRetry(env, psid, text); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
     }
     reply = stripMarkdown(reply);
-    history.push({ role: 'assistant', content: reply });
+    if (!(waitingSent && reply === WAITING_MSG)) history.push({ role: 'assistant', content: reply });
     history = history.slice(-10);
     if (env.STATE) {
       await env.STATE.put('hist:' + psid, JSON.stringify(history), { expirationTtl: 60 * 60 * 24 * 365 });
       await env.STATE.put('session:' + psid, JSON.stringify(session), { expirationTtl: 60 * 60 * 24 * 365 });
     }
     // Send the reply first; lead saving must not delay the answer.
-    await send(env, psid, reply); replySent = true;
+    if (!(waitingSent && reply === WAITING_MSG)) { await send(env, psid, reply); }
+    replySent = true;
     // Completed lead: single full-info message OR info spread across messages.
     const userConvo = history.filter(h => h.role === 'user').map(h => h.content || '').join('\n');
     const m = bnDigits(userConvo).replace(/[\s-]/g, '').match(/(\+?880|0)1[3-9]\d{8}/);
