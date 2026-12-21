@@ -284,15 +284,15 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
         if (!process.env.SYNC_TOKEN || auth !== 'Bearer ' + process.env.SYNC_TOKEN) {
           res.writeHead(403, { 'Content-Type': 'application/json' }); res.end('{"ok":false}'); return;
         }
-        const dirs = ['/data', process.cwd(), path.join(process.cwd(), 'data')];
+        const dirs = [process.cwd(), path.join(process.cwd(), 'data'), '/data', '/app', '/app/data', '/home'];
         let found: string | null = null;
         for (const d of dirs) {
           try {
             for (const f of fs.readdirSync(d)) {
-              if (/\.(db|sqlite|sqlite3)$/i.test(f)) { found = path.join(d, f); break; }
+              if (/\.(db|sqlite|sqlite3)$/i.test(f)) { const fp = path.join(d, f); try { if (!found || fs.statSync(fp).size > fs.statSync(found).size) found = fp; } catch {} }
             }
           } catch {}
-          if (found) break;
+          
         }
         if (!found) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"ok":false,"error":"no sqlite file"}'); return; }
         const data = fs.readFileSync(found);
