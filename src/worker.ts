@@ -2799,8 +2799,8 @@ export default {
 
     if (url.pathname === '/admin/messenger-profile' && (req.method === 'POST' || req.method === 'GET')) {
       // Messenger persistent menu beside chat input + greeting + ice
-      // breakers (Ira 2026-12-21). Buttons: About, Privacy Policy, More
-      // (User Data Deletion, Terms of Service, stop/start notifications).
+      // breakers (Ira 2026-12-21). Flat buttons: About, Privacy Policy, User Data Deletion,
+      // Terms of Service, stop/start notifications, delete data.
       const auth = req.headers.get('authorization') || '';
       if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
       if (!env.PAGE_ACCESS_TOKEN) return Response.json({ ok: false, error: 'PAGE_ACCESS_TOKEN missing' }, { status: 500 });
@@ -2822,13 +2822,11 @@ export default {
         persistent_menu: [{ locale: 'default', composer_input_disabled: false, call_to_actions: [
           { type: 'web_url', title: 'About', url: base + '/about', webview_height_ratio: 'full' },
           { type: 'web_url', title: 'Privacy Policy', url: base + '/privacy', webview_height_ratio: 'full' },
-          { type: 'nested', title: 'More', call_to_actions: [
-            { type: 'web_url', title: 'User Data Deletion', url: base + '/data-deletion', webview_height_ratio: 'full' },
-            { type: 'web_url', title: 'Terms of Service', url: base + '/terms', webview_height_ratio: 'full' },
-            { type: 'postback', title: 'নোটিফিকেশন বন্ধ করুন', payload: 'নোটিফিকেশন বন্ধ করুন' },
-            { type: 'postback', title: 'নোটিফিকেশন চালু করুন', payload: 'নোটিফিকেশন চালু করুন' },
-            { type: 'postback', title: 'আমার তথ্য মুছে দিন', payload: 'আমার তথ্য মুছে দিন' },
-          ] },
+          { type: 'web_url', title: 'User Data Deletion', url: base + '/data-deletion', webview_height_ratio: 'full' },
+          { type: 'web_url', title: 'Terms of Service', url: base + '/terms', webview_height_ratio: 'full' },
+          { type: 'postback', title: 'নোটিফিকেশন বন্ধ করুন', payload: 'নোটিফিকেশন বন্ধ করুন' },
+          { type: 'postback', title: 'নোটিফিকেশন চালু করুন', payload: 'নোটিফিকেশন চালু করুন' },
+          { type: 'postback', title: 'আমার তথ্য মুছে দিন', payload: 'আমার তথ্য মুছে দিন' },
         ] }],
       };
       const r = await fetch(profileUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
