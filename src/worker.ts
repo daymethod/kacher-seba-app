@@ -31,6 +31,7 @@ export interface Env {
   EMAIL_API_URL?: string;
   EMAIL_API_KEY?: string;
   WAITING_AFTER_MS?: string | number; // test override only; production unset = 15000
+  OUTBOUND_PACE_MS?: string | number; // test override only; production unset = 500
   PAGE_ID?: string;
 }
 export interface ChatMessage {
@@ -95,6 +96,23 @@ let fbRestrictionLoadPromise: Promise<void> | null = null;
 // caller re-checks the cooldown flag after the first sets it: exactly
 // one Graph attempt, the rest gated with zero Graph calls.
 let fbGraphChain: Promise<unknown> = Promise.resolve();
+// One message = one reply, sent one by one (Ira 2026-12-21 correction):
+// every outbound Messenger message (reply, waiting, fallback, proactive)
+// goes through the serialized Graph lock AND a global pacing gap, so a
+// burst of inbound messages can never become a burst of outbound sends
+// to Facebook. Sender actions (typing/mark_seen) are already deduped.
+let lastGraphMessageAt = 0;
+function outboundPaceMs(env: Env) {
+  const v = Number((env as any).OUTBOUND_PACE_MS);
+  if (Number.isFinite(v) && v >= 0 && (env as any).OUTBOUND_PACE_MS !== undefined) return v;
+  const w = Number((env as any).WAITING_AFTER_MS);
+  if (w > 0) return Math.min(50, w); // chaos-test timing scale only
+  return 500;
+}
+async function paceOutbound(env: Env) {
+  const wait = lastGraphMessageAt + outboundPaceMs(env) - Date.now();
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+}
 function withFbGraphLock<T>(fn: () => Promise<T>): Promise<T> {
   const run = fbGraphChain.then(fn, fn);
   fbGraphChain = run.then(() => {}, () => {});
@@ -262,6 +280,11 @@ async function sendLocked(env: Env, psid: string, text: string) {
     if (isSendRestricted(psid)) {
       return { ok: false, status: 400, code: 10, subcode: 1893063, restricted: true, cooldownUntil: fbCooldownUntil(psid) };
     }
+    await paceOutbound(env);
+    if (isSendRestricted(psid)) {
+      return { ok: false, status: 400, code: 10, subcode: 1893063, restricted: true, cooldownUntil: fbCooldownUntil(psid) };
+    }
+    lastGraphMessageAt = Date.now();
     const started = Date.now();
     try {
       const res = await fetch(GRAPH + '/me/messages', {
@@ -353,8 +376,12 @@ async function ensureFeatures(env: Env) {
     ['matches', 'job_provider_yes INTEGER'], ['matches', 'job_customer_yes INTEGER'],
     ['matches', 'job_asked_at TEXT'], ['matches', 'salary_provider TEXT'], ['matches', 'salary_customer TEXT'],
     ['matches', 'needs_review INTEGER DEFAULT 0'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
+    ['ai_retry', 'turn_key TEXT'],
   ];
   for (const [t, c] of alters) { try { await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${c}`).run(); } catch {} }
+  // One pending retry per inbound turn (one message = one reply): duplicate
+  // retry scheduling for the same turn can never create a second reply.
+  try { await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS ai_retry_pending_turn ON ai_retry(psid,turn_key) WHERE status='pending' AND turn_key IS NOT NULL").run(); } catch {}
   for (const [id, codes] of Object.entries(CATEGORY_PLACES)) {
     for (let i = 0; i < codes.length; i++) {
       try { await env.DB.prepare('INSERT OR IGNORE INTO category_places(category_id,place,is_main) VALUES (?,?,?)')
@@ -1387,8 +1414,15 @@ const NON_TEXT_REPLY = 'টেক্সট ছাড়া অন্য কোন�
 // of their message, WAITING_MSG is sent once for that turn; send failure
 // is fail-logged and retried. A real/deterministic reply sent in the
 // window suppresses it (lastMessageSentAt check).
-interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; text?: string; stage: number; stopped: boolean; }
-const waitingGuards = new Map<string, WaitingGuard[]>();
+interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; text?: string; stage: number; stopped: boolean; stoppedReason?: string; turns: Map<string, string>; }
+// ONE waiting sequence per user at a time (Ira 2026-12-21 one message =
+// one reply): a burst of inbound messages shares a single waiting
+// sequence instead of one timer per fragment. Each inbound turn is
+// tracked separately and completed only when ITS reply is delivered;
+// the sequence stops when no turn is left waiting. Waiting messages are
+// part of the reply sequence Ira ordered earlier (every 15s), they are
+// not extra final replies.
+const waitingGuards = new Map<string, WaitingGuard>();
 function waitingAfterMs(env: Env) {
   const v = Number((env as any).WAITING_AFTER_MS);
   return v > 0 ? v : WAITING_AFTER_MS;
@@ -1401,22 +1435,40 @@ function waitingAfterMs(env: Env) {
 // Cap 20 waiting sends (~5 min); fallback/retry ends it before that in
 // practice. No timed fallback while AI still working (Ira rejected it).
 const WAITING_MAX_SENDS = 20;
-function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now(), text?: string): WaitingGuard {
-  const existing = (waitingGuards.get(psid) || []).find(g => g.receivedAt === receivedAt);
-  if (existing) { if (text && !existing.text) existing.text = text; return existing; }
-  const guard: WaitingGuard = { psid, receivedAt, waitingSent: false, attempts: 0, timer: null, text, stage: 0, stopped: false };
-  const list = waitingGuards.get(psid) || []; list.push(guard); waitingGuards.set(psid, list);
+function completeWaitingTurn(psid: string, turnKey: string) {
+  const guard = waitingGuards.get(psid);
+  if (!guard) return;
+  guard.turns.delete(turnKey);
+  if (!guard.turns.size) {
+    guard.stopped = true; guard.stoppedReason = 'done';
+    if (guard.timer) clearTimeout(guard.timer);
+    if (waitingGuards.get(psid) === guard) waitingGuards.delete(psid);
+  }
+}
+function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now(), text?: string, turnKey?: string): WaitingGuard {
+  const key = turnKey || ('t' + receivedAt);
+  const existing = waitingGuards.get(psid);
+  if (existing && (!existing.stopped ||
+      (existing.stoppedReason === 'restricted' && isSendRestricted(psid)))) {
+    // Same user already has a waiting sequence (or is in restriction
+    // cooldown): this inbound joins it, no second timer sequence.
+    if (!existing.turns.has(key)) existing.turns.set(key, text || '');
+    if (text) existing.text = text;
+    return existing;
+  }
+  const guard: WaitingGuard = { psid, receivedAt, waitingSent: false, attempts: 0, timer: null, text,
+    stage: 0, stopped: false, turns: new Map([[key, text || '']]) };
+  waitingGuards.set(psid, guard);
   const base = waitingAfterMs(env);
   const scheduleStage = (stage: number) => {
-    if (guard.stopped || stage >= WAITING_MAX_SENDS) return;
+    if (guard.stopped || stage >= WAITING_MAX_SENDS) { if (stage >= WAITING_MAX_SENDS) { guard.stopped = true; guard.stoppedReason = 'cap'; } return; }
     const at = receivedAt + base * (stage + 1); // every 15s from receipt
     guard.timer = setTimeout(() => { fire(stage, 1).catch(() => {}); }, Math.max(0, at - Date.now()));
     if (guard.timer && guard.timer.unref) guard.timer.unref();
   };
   const fire = async (stage: number, attempt: number): Promise<void> => {
-    if (guard.stopped) return;
+    if (guard.stopped || !guard.turns.size) return;
     if (stage < guard.stage) { scheduleStage(guard.stage); return; } // stage already sent (fast-failure path)
-    if ((lastRealMessageSentAt.get(psid) || 0) >= receivedAt) { guard.stopped = true; return; }
     guard.attempts++;
     const msg = WAITING_MSGS[stage === 0 ? 0 : (stage % 2 === 1 ? 1 : 2)]; // 1,2,3,2,3,...
     const sent = await send(env, psid, msg);
@@ -1429,9 +1481,12 @@ function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now(), text
     await failLog(env, 'waiting_send', { psid, status: sent?.status || 0, error: 'waiting send failed attempt ' + guard.attempts });
     if ((sent as any)?.restricted) {
       // Restricted: stop sequence, NO extra attempts (worsens it). Queue
-      // for after the cooldown and SMS-fallback if important + mobile known.
-      guard.stopped = true;
-      if (guard.text) { try { await scheduleAiRetry(env, psid, guard.text, { nextAt: fbCooldownUntil(psid) }); } catch {} }
+      // one retry per waiting inbound turn for after the cooldown and
+      // SMS-fallback if important + mobile known.
+      guard.stopped = true; guard.stoppedReason = 'restricted';
+      for (const [turnKey, turnText] of guard.turns) {
+        try { await scheduleAiRetry(env, psid, turnText, { nextAt: fbCooldownUntil(psid), turnKey }); } catch {}
+      }
       try { await maybeSmsFallback(env, psid, guard.text || ''); } catch {}
       return;
     }
@@ -1444,21 +1499,25 @@ function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now(), text
   scheduleStage(0);
   return guard;
 }
-function waitingGuardFor(env: Env, psid: string, receivedAt: number, text?: string): WaitingGuard {
-  return startWaitingGuard(env, psid, receivedAt, text);
+function waitingGuardFor(env: Env, psid: string, receivedAt: number, text?: string, turnKey?: string): WaitingGuard {
+  return startWaitingGuard(env, psid, receivedAt, text, turnKey);
 }
-async function scheduleAiRetry(env: Env, psid: string, text: string, opts?: { nextAt?: number }) {
+async function scheduleAiRetry(env: Env, psid: string, text: string, opts?: { nextAt?: number; turnKey?: string }) {
   await ensureFeatures(env);
   // During a Messenger restriction the retry must wait out the cooldown.
   const nextAt = Math.max(opts?.nextAt || 0, fbCooldownUntil(psid), Date.now() + 20 * 60 * 1000);
-  const dup = await env.DB.prepare("SELECT id,next_at FROM ai_retry WHERE psid=? AND text=? AND status='pending' LIMIT 1").bind(psid, text).first();
+  // One pending retry per inbound turn: identical texts from different
+  // messages are different turns and each still gets its own reply.
+  const dup = opts?.turnKey
+    ? await env.DB.prepare("SELECT id,next_at FROM ai_retry WHERE psid=? AND turn_key=? AND status='pending' LIMIT 1").bind(psid, opts.turnKey).first()
+    : await env.DB.prepare("SELECT id,next_at FROM ai_retry WHERE psid=? AND text=? AND status='pending' LIMIT 1").bind(psid, text).first();
   if (dup) {
     if (Number(dup.next_at) < nextAt)
       await env.DB.prepare('UPDATE ai_retry SET next_at=? WHERE id=?').bind(nextAt, dup.id).run();
     return dup.id;
   }
-  const r = await env.DB.prepare("INSERT INTO ai_retry(psid,text,attempts,next_at,status,created_at) VALUES (?,?,0,?,'pending',?)")
-    .bind(psid, text, nextAt, new Date().toISOString()).run();
+  const r = await env.DB.prepare("INSERT OR IGNORE INTO ai_retry(psid,text,attempts,next_at,status,created_at,turn_key) VALUES (?,?,0,?,'pending',?,?)")
+    .bind(psid, text, nextAt, new Date().toISOString(), opts?.turnKey || null).run();
   return r.meta && r.meta.last_row_id;
 }
 async function processAiRetries(env: Env, nowMs = Date.now()) {
@@ -1717,7 +1776,7 @@ export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderA
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
-  handleNonTextInbound, NON_TEXT_REPLY, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
+  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -1825,7 +1884,6 @@ async function handleOtpReply(env: Env, psid: string, textRaw: string){
   const sentConfirm = await send(env,psid,confirmMsg);
   if (!sentConfirm || !sentConfirm.ok) {
     await failLog(env,'otp_confirm_send',{psid,status:sentConfirm?.status||0,error:'confirm send failed'});
-    try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান'); } catch {}
     if ((sentConfirm as any)?.restricted) { try { await maybeSmsFallback(env, psid, 'রেজিস্ট্রেশন যাচাই সম্পন্ন', true); } catch {} }
   }
   if (res && p.lead.role === 'provider' && res.status === 'imported' && !res.places_known)
@@ -1861,11 +1919,12 @@ async function handleCancelRequest(env: Env, psid: string, text: string){
   return false;
 }
 
-async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt = Date.now()) {
+async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt = Date.now(), turnKey?: string) {
+  const turn = turnKey || ('t' + receivedAt);
   const text = String(textRaw || '').trim();
   if (!text) return;
   // Waiting timer from receipt (enqueue already started it; reuse).
-  const guard = waitingGuardFor(env, psid, receivedAt, text);
+  const guard = waitingGuardFor(env, psid, receivedAt, text, turn);
   await senderAction(env, psid, 'mark_seen');
   await senderAction(env, psid, 'typing_on');
   // Ira: typing indicator must not stop before AI reply — refresh it until reply sent.
@@ -1884,7 +1943,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
           // retry row guarantees a later real reply/fallback. Generic text
           // so an OTP code is never stored in ai_retry.
           await failLog(env, 'deterministic_send', { psid, error: handler.name + ' handled but no outbound sent' });
-          try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান'); }
+          try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান', { turnKey: turn }); }
           catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
           if (isSendRestricted(psid)) { try { await maybeSmsFallback(env, psid, text, true); } catch {} }
         }
@@ -1928,7 +1987,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     // is not final — schedule retry 20m x3 then FALLBACK_MSG, guaranteed
     // delivery. Fast failure before 15s: send waiting now, once.
     if (!reply) {
-      try { await scheduleAiRetry(env, psid, text); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+      try { await scheduleAiRetry(env, psid, text, { turnKey: turn }); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
       if (!waitingSent && (lastMessageSentAt.get(psid) || 0) < receivedAt) {
         const wSent = await send(env, psid, WAITING_MSG);
         waitingSent = !!(wSent && wSent.ok); guard.waitingSent = waitingSent; if (waitingSent && guard.stage < 1) guard.stage = 1;
@@ -1954,7 +2013,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       replySent = !!(sent && sent.ok);
       if (!replySent) {
         await failLog(env, 'reply_send', { psid, status: sent?.status || 0, error: 'reply send failed' });
-        try { await scheduleAiRetry(env, psid, text); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+        try { await scheduleAiRetry(env, psid, text, { turnKey: turn }); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
         if ((sent as any)?.restricted) { try { await maybeSmsFallback(env, psid, text); } catch {} }
       }
     } else replySent = true;
@@ -2032,32 +2091,44 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     if (!replySent && (lastMessageSentAt.get(psid) || 0) < receivedAt) {
       const sent = await send(env, psid, FALLBACK_MSG).catch(() => null);
       if (!(sent && sent.ok)) {
-        try { await scheduleAiRetry(env, psid, text); } catch (e2: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e2.message }); }
+        try { await scheduleAiRetry(env, psid, text, { turnKey: turn }); } catch (e2: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e2.message }); }
       }
     } }
   // Sending a message already clears the typing indicator; only spend a
   // typing_off call when this handler sent nothing (error paths).
-  finally { clearInterval(typingTimer); if ((lastMessageSentAt.get(psid) || 0) < handlerStartedAt) await senderAction(env, psid, 'typing_off'); }
+  finally { clearInterval(typingTimer); completeWaitingTurn(psid, turn); if ((lastMessageSentAt.get(psid) || 0) < handlerStartedAt) await senderAction(env, psid, 'typing_off'); }
 }
 
-// --- Per-user message queue (prepared 2026-12-19, not yet deployed) ---
-// Problem: each webhook message ran handleTextAI independently, so a user
-// sending several short messages while the AI was thinking got replies out
-// of order, and history/lead parsing raced. Fix: queue text per PSID in D1,
-// wait for a short quiet window so a burst becomes one combined turn, then
-// process one batch at a time per user. Typing stays on from first message
-// until the reply is sent. Non-text messages never reach here (no reply).
-const QUEUE_QUIET_MS = 2000;      // burst window: wait until 2s of quiet
-const QUEUE_MAX_WAIT_MS = 8000;   // but never hold a batch longer than 8s
+// --- One message = one reply, one by one (Ira 2026-12-21) ---
+// "one message equal one reply no Q needed": the old 2s-quiet/max-8s
+// debounce that merged a burst into one combined turn is REMOVED.
+// Processing starts immediately. Each inbound message is stored as its
+// own work row (restart safety + duplicate-mid guard only, no waiting,
+// no merging) and handled strictly one by one in arrival order per
+// user under the per-user lock: 4 messages = 4 replies, sequential.
+// Messages arriving while the AI is busy wait as separate rows and each
+// produces its own reply. Outbound sends are additionally serialized
+// and paced globally (withFbGraphLock + paceOutbound) so replies never
+// burst to Facebook. ai_retry (failed-send storage) is separate and
+// unchanged in purpose.
 const QUEUE_LOCK_MS = 60000;      // lock expiry; heartbeat extends it
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
+// Arrival sequence assigned synchronously at enqueue entry (before any
+// await) so text/like order is exact even under concurrent webhook calls.
+let inboundSeq = 0;
+function nextInboundSeq() {
+  const v = Date.now() * 1000;
+  inboundSeq = Math.max(v, inboundSeq + 1);
+  return inboundSeq;
+}
 async function ensureQueue(env: Env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS msg_queue (
     id INTEGER PRIMARY KEY AUTOINCREMENT, psid TEXT NOT NULL, mid TEXT UNIQUE,
     text TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending')`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS msg_lock (
     psid TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER NOT NULL)`).run();
+  try { await env.DB.prepare('ALTER TABLE msg_queue ADD COLUMN seq BIGINT').run(); } catch {}
 }
 
 async function acquireQueueLock(env: Env, psid: string, owner: string) {
@@ -2080,25 +2151,28 @@ async function processQueue(env: Env, psid: string) {
   }, 20000);
   let batchFailed = false;
   try {
-    // Recover rows a crashed processor left mid-batch.
+    // Recover rows a crashed processor left mid-message.
     await env.DB.prepare("UPDATE msg_queue SET status='pending' WHERE psid=? AND status='processing'").bind(psid).run();
     for (;;) {
-      const rows = (await env.DB.prepare(
-        "SELECT id, text, created_at FROM msg_queue WHERE psid=? AND status='pending' ORDER BY id").bind(psid).all()).results || [];
-      if (!rows.length) break;
-      // Debounce: hold until 2s quiet, max 8s from first queued message.
-      const firstAt = rows[0].created_at, lastAt = rows[rows.length - 1].created_at;
-      const wait = Math.min(QUEUE_QUIET_MS - (Date.now() - lastAt), QUEUE_MAX_WAIT_MS - (Date.now() - firstAt));
-      if (wait > 0) { await sleep(wait); continue; }
-      const ids = rows.map(r => r.id);
-      await env.DB.prepare(`UPDATE msg_queue SET status='processing' WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
+      // ONE message at a time, oldest first, immediately. No debounce,
+      // no merging: this message gets exactly its own reply.
+      const row = await env.DB.prepare(
+        "SELECT id, mid, text, created_at FROM msg_queue WHERE psid=? AND status='pending' ORDER BY COALESCE(seq, created_at*1000), id LIMIT 1").bind(psid).first();
+      if (!row) break;
+      await env.DB.prepare("UPDATE msg_queue SET status='processing' WHERE id=?").bind(row.id).run();
       try {
-        await handleTextAI(env, psid, rows.map(r => r.text).join('\n'), Number(rows[0].created_at) || Date.now());
-        await env.DB.prepare(`DELETE FROM msg_queue WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
+        if (String(row.text).startsWith(NON_TEXT_MARKER)) {
+          await handleNonTextInbound(env, psid, String(row.text).slice(NON_TEXT_MARKER.length) || 'attachment', row.mid || undefined);
+        } else {
+          await handleTextAI(env, psid, row.text, Number(row.created_at) || Date.now(), row.mid || undefined);
+        }
+        // Keep the row as 'done' (7-day retention) so a duplicate webhook
+        // delivery of the same mid can never produce a second reply.
+        await env.DB.prepare("UPDATE msg_queue SET status='done' WHERE id=?").bind(row.id).run();
       } catch (e: any) {
-        await failLog(env,'queue_batch',{psid,error:e.message,msg_len:rows.map(r=>r.text).join(' ').length});
-        await env.DB.prepare(`UPDATE msg_queue SET status='pending' WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
-        batchFailed = true; break; // do not spin on a failing batch; next message/schedule retries
+        await failLog(env,'queue_message',{psid,error:e.message,msg_len:String(row.text||'').length});
+        await env.DB.prepare("UPDATE msg_queue SET status='pending' WHERE id=?").bind(row.id).run();
+        batchFailed = true; break; // do not spin/reorder; next message/schedule retries this one first
       }
     }
   } finally {
@@ -2121,14 +2195,14 @@ async function processQueue(env: Env, psid: string) {
 // never inserted. Photo+caption text processed as text normally.
 // Restriction cooldown still applies. No timed fallback while AI is
 // working on a TEXT turn (Ira rejected that).
-const lastNonTextReplyAt = new Map<string, number>();
-async function handleNonTextInbound(env: Env, psid: string, kind = 'attachment') {
+async function handleNonTextInbound(env: Env, psid: string, kind = 'attachment', turnKey?: string) {
   const receivedAt = Date.now();
   if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
   await appendSession(env, psid, 'user', '[' + kind + ' পাঠিয়েছেন, লেখা নেই]');
-  // Burst of photos: one reply covers the batch (restriction safety).
-  if (receivedAt - (lastNonTextReplyAt.get(psid) || 0) < 30000) return { ok: true, deduped: true };
-  lastNonTextReplyAt.set(psid, receivedAt);
+  // One message = one reply (Ira 2026-12-21): like-button/sticker/photo
+  // each get their own reply, one by one in order via the same per-user
+  // sequential path as text. No burst dedupe, no merging. Outbound
+  // pacing/serialization prevents a Facebook send burst.
   await senderAction(env, psid, 'mark_seen').catch(() => {});
   let history: any[] = [], summary = '', session = null;
   if (env.STATE) {
@@ -2150,23 +2224,45 @@ async function handleNonTextInbound(env: Env, psid: string, kind = 'attachment')
   const sent: any = await send(env, psid, replyText);
   if (sent && sent.ok) { await appendSession(env, psid, 'assistant', replyText); return { ok: true, via: raced.kind === 'ai' && raced.reply ? 'ai' : 'fallback' }; }
   await failLog(env, 'nontext_send', { psid, status: sent?.status || 0, error: 'non-text reply send failed kind ' + kind });
-  try { await scheduleAiRetry(env, psid, 'আমি ছবি/অডিও পাঠিয়েছি, লিখে তথ্য দিতে হবে কিনা জানান'); } catch {}
+  try { await scheduleAiRetry(env, psid, 'আমি ছবি/অডিও পাঠিয়েছি, লিখে তথ্য দিতে হবে কিনা জানান', turnKey ? { turnKey } : undefined); } catch {}
   if (sent && sent.restricted && env.STATE && await env.STATE.get('otp:' + psid)) {
     try { await maybeSmsFallback(env, psid, 'রেজিস্ট্রেশন যাচাই', true); } catch {}
   }
   return { ok: false, restricted: !!(sent && sent.restricted) };
 }
+const NON_TEXT_MARKER = '\u0000NON_TEXT:';
+async function enqueueNonText(env: Env, psid: string, kind: string, mid: string) {
+  const seq = nextInboundSeq();
+  const receivedAt = Date.now();
+  const turnKey = mid || ('gen:' + receivedAt + ':' + Math.random().toString(36).slice(2, 10));
+  if (!env.DB) { await handleNonTextInbound(env, psid, kind, turnKey); return; }
+  await ensureQueue(env);
+  const ins = await env.DB.prepare("INSERT OR IGNORE INTO msg_queue(psid,mid,text,created_at,status,seq) VALUES (?,?,?,?,'pending',?)")
+    .bind(psid, turnKey, NON_TEXT_MARKER + kind, receivedAt, seq).run();
+  if (!ins.meta || !ins.meta.changes) return; // duplicate delivery: one reply only
+  await processQueue(env, psid);
+}
 async function enqueueText(env: Env, psid: string, text: string, mid: string) {
+  const seq = nextInboundSeq();
   const clean = String(text || '').trim();
   if (!clean) return;
   const receivedAt = Date.now();
-  startWaitingGuard(env, psid, receivedAt, clean); // 15s from receipt, before queue lock
-  if (!env.DB) { await handleTextAI(env, psid, clean, receivedAt); return; }
+  const turnKey = mid || ('gen:' + receivedAt + ':' + Math.random().toString(36).slice(2, 10));
+  startWaitingGuard(env, psid, receivedAt, clean, turnKey); // 15s from receipt
+  if (!env.DB) { await handleTextAI(env, psid, clean, receivedAt, turnKey); return; }
+  await ensureQueue(env);
+  // Insert FIRST so row order = arrival order even when text and
+  // like/sticker messages arrive together; sender actions after.
+  const ins = await env.DB.prepare("INSERT OR IGNORE INTO msg_queue(psid,mid,text,created_at,status,seq) VALUES (?,?,?,?,'pending',?)")
+    .bind(psid, turnKey, clean, receivedAt, seq).run();
+  if (!ins.meta || !ins.meta.changes) {
+    // Duplicate webhook delivery of the same message: already handled or
+    // in progress. One message = one reply, so no second processing.
+    completeWaitingTurn(psid, turnKey);
+    return;
+  }
   await senderAction(env, psid, 'mark_seen').catch(() => {});
   await senderAction(env, psid, 'typing_on').catch(() => {});
-  await ensureQueue(env);
-  await env.DB.prepare("INSERT OR IGNORE INTO msg_queue(psid,mid,text,created_at,status) VALUES (?,?,?,?,'pending')")
-    .bind(psid, mid || ('gen:' + Date.now() + ':' + Math.random().toString(36).slice(2, 10)), clean, receivedAt).run();
   await processQueue(env, psid);
 }
 
@@ -2454,7 +2550,7 @@ export default {
               const atts = event.message.attachments || [];
               const kind = event.message.sticker_id ? 'sticker'
                 : atts.length ? String(atts[0].type || 'attachment') : 'like';
-              ctx.waitUntil(handleNonTextInbound(env, psid, kind));
+              ctx.waitUntil(enqueueNonText(env, psid, kind, mid));
             }
             else if (event.postback && (event.postback.title || event.postback.payload)) ctx.waitUntil(enqueueText(env, psid, event.postback.title || event.postback.payload, mid));
           }
