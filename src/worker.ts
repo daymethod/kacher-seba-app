@@ -375,7 +375,7 @@ async function ensureFeatures(env: Env) {
     ['matches', 'job_provider_yes INTEGER'], ['matches', 'job_customer_yes INTEGER'],
     ['matches', 'job_asked_at TEXT'], ['matches', 'salary_provider TEXT'], ['matches', 'salary_customer TEXT'],
     ['matches', 'needs_review INTEGER DEFAULT 0'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
-    ['ai_retry', 'turn_key TEXT'],
+    ['ai_retry', 'turn_key TEXT'], ['providers', 'notifications_enabled INTEGER DEFAULT 1'], ['customers', 'notifications_enabled INTEGER DEFAULT 1'],
   ];
   for (const [t, c] of alters) { try { await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${c}`).run(); } catch {} }
   // One pending retry per queue batch turn: duplicate retry scheduling
@@ -860,6 +860,7 @@ async function startSyncConversations(env: Env, cap = 5, waitUntil?: (p: Promise
 // fb.me/kacherseba instead, never ask reply to the sender number. Every
 // attempt is written into the AI session.
 async function sendSmart(env: Env, psid: string, text: string) {
+  if (env.STATE && await env.STATE.get('notify_off:' + psid)) return { via: 'opt_out', ok: false };
   const last = await lastInboundAt(env, psid);
   const outside = last > 0 && Date.now() - last > 24 * 60 * 60 * 1000;
   if (!outside) {
@@ -1188,7 +1189,7 @@ async function notifyProvidersForRequest(env: Env, requestId: number) {
      JOIN provider_categories pc ON pc.provider_id=p.id
      JOIN requests r ON r.id=?
      WHERE pc.category_id=r.category_id
-       AND p.status='active' AND p.psid<>''
+       AND p.status='active' AND p.psid<>'' AND COALESCE(p.notifications_enabled,1)=1
      ORDER BY p.id LIMIT 200`
   ).bind(requestId).all();
   const areaRank = (p: any) => {
@@ -1908,7 +1909,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
@@ -2216,6 +2217,78 @@ async function resendOtp(env: Env, psid: string): Promise<Row> {
   return { ok: sent, status: sent ? 'sent' : 'send_failed', sent };
 }
 
+// User data deletion + notification opt-out (Meta policy pages promise
+// these; implemented in app, not only written). Deletion is two-step:
+// request -> explicit confirmation within 15 minutes, same Messenger
+// account. Direct replies still work; proactive order/job notifications
+// stop when opted out. OTP the user themselves starts is unaffected.
+async function handlePrivacyRequest(env: Env, psid: string, text: string) {
+  if (!env.DB || !env.STATE) return false;
+  const t = text.trim();
+  const stop = /^(নোটিফিকেশন বন্ধ করুন|নোটিফিকেশন বন্ধ করো|নোটিফিকেশন বন্ধ|stop notifications?|turn off notifications?|notifications? off)[।.! ]*$/i.test(t);
+  const start = /^(নোটিফিকেশন চালু করুন|নোটিফিকেশন চালু করো|নোটিফিকেশন চালু|start notifications?|turn on notifications?|notifications? on)[।.! ]*$/i.test(t);
+  if (stop || start) {
+    await ensureFeatures(env);
+    if (stop) await env.STATE.put('notify_off:' + psid, '1', { expirationTtl: 60 * 60 * 24 * 365 });
+    else await env.STATE.delete('notify_off:' + psid);
+    const val = stop ? 0 : 1;
+    try { await env.DB.prepare('UPDATE providers SET notifications_enabled=? WHERE psid=?').bind(val, psid).run(); } catch {}
+    try { await env.DB.prepare('UPDATE customers SET notifications_enabled=? WHERE psid=?').bind(val, psid).run(); } catch {}
+    await send(env, psid, stop
+      ? 'নোটিফিকেশন বন্ধ করা হয়েছে। এখন থেকে কাজ/অর্ডারের আপডেট পাঠানো হবে না। আবার চালু করতে লিখুন: নোটিফিকেশন চালু করুন'
+      : 'নোটিফিকেশন চালু করা হয়েছে। এখন থেকে কাজ/অর্ডারের আপডেট পাঠানো হবে।');
+    return true;
+  }
+  const confirm = /^(হ্যাঁ,? মুছে দিন|হ্যা,? মুছে দিন|yes,? delete|confirm delete|মুছে দিন নিশ্চিত)[।.! ]*$/i.test(t);
+  if (confirm) {
+    const pending = await env.STATE.get('deleteconfirm:' + psid);
+    if (!pending) { await send(env, psid, 'তথ্য মুছে ফেলার কোনো অপেক্ষমাণ অনুরোধ পাওয়া যায়নি। মুছতে চাইলে লিখুন: আমার তথ্য মুছে দিন'); return true; }
+    await ensureFeatures(env); await ensureMatches(env);
+    const provs = (await env.DB.prepare('SELECT id FROM providers WHERE psid=?').bind(psid).all()).results || [];
+    const custs = (await env.DB.prepare('SELECT id FROM customers WHERE psid=?').bind(psid).all()).results || [];
+    for (const c of custs) {
+      try { await env.DB.prepare('DELETE FROM matches WHERE request_id IN (SELECT id FROM requests WHERE customer_id=?)').bind(c.id).run(); } catch {}
+      try { await env.DB.prepare('DELETE FROM requests WHERE customer_id=?').bind(c.id).run(); } catch {}
+    }
+    for (const pr of provs) {
+      try { await env.DB.prepare('DELETE FROM matches WHERE provider_id=?').bind(pr.id).run(); } catch {}
+      try { await env.DB.prepare('DELETE FROM provider_categories WHERE provider_id=?').bind(pr.id).run(); } catch {}
+    }
+    const deletes: Array<[string, any[]]> = [
+      ['DELETE FROM providers WHERE psid=?', [psid]],
+      ['DELETE FROM customers WHERE psid=?', [psid]],
+      ['DELETE FROM lead_staging WHERE psid=?', [psid]],
+      ['DELETE FROM ai_retry WHERE psid=?', [psid]],
+      ['DELETE FROM msg_queue WHERE psid=?', [psid]],
+      ['UPDATE fail_logs SET psid=NULL WHERE psid=?', [psid]],
+      ["DELETE FROM kv WHERE key LIKE ?", ['verified:' + psid + ':%']],
+    ];
+    for (const [sql, binds] of deletes) { try { await env.DB.prepare(sql).bind(...binds).run(); } catch {} }
+    for (const key of ['hist:', 'summary:', 'session:', 'lastin:', 'otp:', 'notify_off:', 'deleteconfirm:', 'conv:', 'placeask:', 'placeactual:', 'salaryask:', 'gotjobask:'])
+      { try { await env.STATE.delete(key + psid); } catch {} }
+    await send(env, psid, 'আপনার কাছের সেবা-র তথ্য মুছে ফেলা হয়েছে। সেবাদাতা/কাস্টমার রেজিস্ট্রেশন, অপেক্ষমাণ OTP, নোটিফিকেশন সেটিং ও কথোপকথনের ইতিহাস আমাদের সিস্টেম থেকে মুছে দেওয়া হয়েছে। আবার সেবা দিতে বা নিতে চাইলে নতুন করে মেসেজ করুন।');
+    return true;
+  }
+  const del = /(আমার তথ্য মুছে দিন|আমার তথ্য ডিলিট|তথ্য মুছে ফেলুন|delete my (information|data|account)|delete my info)/i.test(t);
+  if (!del) return false;
+  const prov = await env.DB.prepare('SELECT id,mobile FROM providers WHERE psid=?').bind(psid).first();
+  const cust = await env.DB.prepare('SELECT id,mobile FROM customers WHERE psid=?').bind(psid).first();
+  const lead = await env.DB.prepare('SELECT id FROM lead_staging WHERE psid=? LIMIT 1').bind(psid).first().catch(() => null);
+  if (!prov && !cust && !lead) {
+    await send(env, psid, 'এই Messenger অ্যাকাউন্টে আপনার কোনো সেবাদাতা/কাস্টমার রেজিস্ট্রেশন পাওয়া যায়নি। অন্য মোবাইল নম্বর দিয়ে রেজিস্ট্রেশন করে থাকলে সেই নম্বরটি লিখে জানান।');
+    return true;
+  }
+  const mobileInText = (bnDigits(t).match(/01[3-9]\d{8}/) || [])[0];
+  const knownMobiles = [prov?.mobile, cust?.mobile].filter(Boolean);
+  if (mobileInText && knownMobiles.length && !knownMobiles.includes(mobileInText)) {
+    await send(env, psid, 'দেওয়া মোবাইল নম্বরটি এই Messenger অ্যাকাউন্টের রেজিস্ট্রেশনের সঙ্গে মিলছে না। নিরাপত্তার জন্য রেজিস্ট্রেশনের মোবাইল নম্বরটি ঠিকভাবে লিখুন।');
+    return true;
+  }
+  await env.STATE.put('deleteconfirm:' + psid, String(Date.now()), { expirationTtl: 900 });
+  await send(env, psid, 'আপনি কি নিশ্চিত যে কাছের সেবা থেকে আপনার সব তথ্য মুছে ফেলতে চান? মুছে ফেললে রেজিস্ট্রেশন, কাজ/অর্ডারের আপডেট ও কথোপকথনের ইতিহাস থাকবে না। নিশ্চিত করতে ১৫ মিনিটের মধ্যে লিখুন: হ্যাঁ, মুছে দিন');
+  return true;
+}
+
 async function handleCancelRequest(env: Env, psid: string, text: string){
   if(!env.DB||text.length>40||!/^(বাতিল|cancel|কাজ বাতিল|অনুরোধ বাতিল|বাতিল করুন|বাতিল করো|বাতিল করেন)[।.! ]*$/i.test(text.trim())) return false;
   const cust=await env.DB.prepare('SELECT id FROM customers WHERE psid=?').bind(psid).first();
@@ -2239,7 +2312,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   let replySent = false;
   try {
     if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
-    const deterministic = [handleCancelRequest, handleSalaryReply,
+    const deterministic = [handlePrivacyRequest, handlePrivacyRequest, handleCancelRequest, handleSalaryReply,
       handleGotJobReply, handlePlaceActualReply, handlePlaceAnswer, handleCallConfirmation, handleProviderAccept];
     for (const handler of deterministic) {
       if (await handler(env, psid, text)) {
