@@ -113,8 +113,9 @@ async function senderAction(env: Env, psid: string, action: string) {
   const now = Date.now();
   if (now < senderActionCooldownUntil) { console.log('FBAPI skip', action, 'cooldown'); return; }
   const key = psid + ':' + action;
-  // De-dupe bursts: same action for same user within 12s is one API call.
-  if (action !== 'typing_off' && now - (lastSenderActionAt.get(key) || 0) < 12000) return;
+  // De-dupe bursts; typing_on refreshes every 5s so indicator stays visible.
+  const dedupeMs = action === 'typing_on' ? 4000 : 12000;
+  if (action !== 'typing_off' && now - (lastSenderActionAt.get(key) || 0) < dedupeMs) return;
   lastSenderActionAt.set(key, now);
   if (lastSenderActionAt.size > 5000) for (const [k, v] of lastSenderActionAt) if (now - v > 60000) lastSenderActionAt.delete(k);
   try {
@@ -957,7 +958,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
   await senderAction(env, psid, 'mark_seen');
   await senderAction(env, psid, 'typing_on');
   // Ira: typing indicator must not stop before AI reply — refresh it until reply sent.
-  const typingTimer = setInterval(() => { senderAction(env, psid, 'typing_on').catch(() => {}); }, 15000);
+  const typingTimer = setInterval(() => { senderAction(env, psid, 'typing_on').catch(() => {}); }, 5000);
   const handlerStartedAt = Date.now();
   let replySent = false;
   try {
