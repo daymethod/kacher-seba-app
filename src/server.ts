@@ -277,6 +277,28 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
         res.end(JSON.stringify({ ok: dbOk, service: 'kacher-seba-messenger', db: dbOk ? 'ok' : 'fail' }));
         return;
       }
+      // Protected old-SQLite download: backup must live on Muse computer,
+      // not FadeHost (Ira 2026-12-21). Bearer SYNC_TOKEN only.
+      if (req.method === 'GET' && String(req.url).split('?')[0] === '/admin/download-old-sqlite') {
+        const auth = String(req.headers.authorization || '');
+        if (!process.env.SYNC_TOKEN || auth !== 'Bearer ' + process.env.SYNC_TOKEN) {
+          res.writeHead(403, { 'Content-Type': 'application/json' }); res.end('{"ok":false}'); return;
+        }
+        const dirs = ['/data', process.cwd(), path.join(process.cwd(), 'data')];
+        let found: string | null = null;
+        for (const d of dirs) {
+          try {
+            for (const f of fs.readdirSync(d)) {
+              if (/\.(db|sqlite|sqlite3)$/i.test(f)) { found = path.join(d, f); break; }
+            }
+          } catch {}
+          if (found) break;
+        }
+        if (!found) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"ok":false,"error":"no sqlite file"}'); return; }
+        const data = fs.readFileSync(found);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'X-Sqlite-Name': path.basename(found) });
+        res.end(data); return;
+      }
       const chunks: Buffer[] = []; let size = 0;
       for await (const c of req) { size += c.length; if (size > 1024 * 1024) { res.writeHead(413, { 'Content-Type': 'text/plain' }); res.end('Payload too large'); return; } chunks.push(c); }
       const body = Buffer.concat(chunks);
