@@ -633,7 +633,8 @@ async function handlePlaceActualReply(env: Env, psid: string, text: string) {
   return true;
 }
 // ---- AI waiting retries: keep-waiting message, retry every 20 min, max 3 ----
-const WAITING_MSG = 'আপনার মেসেজটি পেয়েছি। একটু অপেক্ষা করুন, উত্তর তৈরি হচ্ছে।';
+const WAITING_MSGS = ['আপনার মেসেজটি পেয়েছি। একটু অপেক্ষা করুন।', 'অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন, উত্তর তৈরি হচ্ছে।', 'আরেকটু অপেক্ষা করুন, আমরা উত্তর পাঠাচ্ছি।'];
+const WAITING_MSG = WAITING_MSGS[0];
 const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন — আপনি সেবা দিবেন নাকি সেবা নিবেন, আর কোন সেবা দরকার বা দেন, তা জানালেই আমরা সাহায্য করবো।';
 async function scheduleAiRetry(env: Env, psid: string, text: string) {
   await ensureFeatures(env);
@@ -673,8 +674,9 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
       await env.DB.prepare("UPDATE ai_retry SET status='fallback',attempts=? WHERE id=?").bind(Number(r.attempts) + 1, r.id).run();
       n++;
     } else {
-      await send(env, r.psid, WAITING_MSG);
-      await appendSession(env, r.psid, 'assistant', WAITING_MSG);
+      const waitingMsg = WAITING_MSGS[Math.min(Number(r.attempts) + 1, WAITING_MSGS.length - 1)];
+      await send(env, r.psid, waitingMsg);
+      await appendSession(env, r.psid, 'assistant', waitingMsg);
       await env.DB.prepare('UPDATE ai_retry SET attempts=?,next_at=? WHERE id=?')
         .bind(Number(r.attempts) + 1, nowMs + 20 * 60 * 1000, r.id).run();
     }
@@ -813,7 +815,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, FALLBACK_MSG, callAI };
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, FALLBACK_MSG, callAI };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
