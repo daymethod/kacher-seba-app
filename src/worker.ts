@@ -87,6 +87,19 @@ let senderActionCooldownUntil = 0;
 let fbGlobalCooldownUntil = 0;
 const fbPsidCooldownUntil = new Map<string, number>();
 let fbRestrictionLoaded = false;
+let fbRestrictionLoadPromise: Promise<void> | null = null;
+// Serialize ALL Graph message calls (send + sender actions). Live leak
+// 2026-12-21 15:01 UTC: waiting timer and reply send ran concurrently,
+// both passed the gate before either saw 1893063, so extra attempts hit
+// Facebook after restriction was detected. With one lock, the second
+// caller re-checks the cooldown flag after the first sets it: exactly
+// one Graph attempt, the rest gated with zero Graph calls.
+let fbGraphChain: Promise<unknown> = Promise.resolve();
+function withFbGraphLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = fbGraphChain.then(fn, fn);
+  fbGraphChain = run.then(() => {}, () => {});
+  return run;
+}
 let fbRestrictionEmailAt = 0;
 const FB_RESTRICT_BASE_MS = 30 * 60 * 1000;
 function isRestrictionError(code: number, subcode: number) {
@@ -95,12 +108,20 @@ function isRestrictionError(code: number, subcode: number) {
 function isWindowError(subcode: number) { return subcode === 2018278 || subcode === 2534022; }
 async function loadFbRestriction(env: Env) {
   if (fbRestrictionLoaded) return;
-  fbRestrictionLoaded = true;
-  if (!env.STATE) return;
-  try {
-    const g = JSON.parse(await env.STATE.get('fb:restrict:global') || 'null');
-    if (g && Number(g.until) > Date.now()) fbGlobalCooldownUntil = Number(g.until);
-  } catch {}
+  // Share one load promise: concurrent callers must not pass the gate
+  // while the kv read is still in flight.
+  if (!fbRestrictionLoadPromise) {
+    fbRestrictionLoadPromise = (async () => {
+      if (env.STATE) {
+        try {
+          const g = JSON.parse(await env.STATE.get('fb:restrict:global') || 'null');
+          if (g && Number(g.until) > Date.now()) fbGlobalCooldownUntil = Math.max(fbGlobalCooldownUntil, Number(g.until));
+        } catch {}
+      }
+      fbRestrictionLoaded = true;
+    })();
+  }
+  await fbRestrictionLoadPromise;
 }
 function fbCooldownUntil(psid?: string) {
   return Math.max(fbGlobalCooldownUntil, psid ? (fbPsidCooldownUntil.get(psid) || 0) : 0);
@@ -108,6 +129,17 @@ function fbCooldownUntil(psid?: string) {
 function isSendRestricted(psid?: string) { return Date.now() < fbCooldownUntil(psid); }
 async function noteFbRestriction(env: Env, psid: string, code: number, subcode: number, stage: string) {
   const now = Date.now();
+  // IMMEDIATE in-memory flag, synchronously before ANY await (kv strikes
+  // read/write, failLog, email). Live leak 15:01 UTC: flag was set only
+  // after kv awaits, so a concurrent waiting send passed the gate and
+  // hit Facebook again after restriction was already detected.
+  const provisionalUntil = now + FB_RESTRICT_BASE_MS;
+  if (isWindowError(subcode) && psid) {
+    fbPsidCooldownUntil.set(psid, Math.max(fbPsidCooldownUntil.get(psid) || 0, provisionalUntil));
+  } else {
+    fbGlobalCooldownUntil = Math.max(fbGlobalCooldownUntil, provisionalUntil);
+    senderActionCooldownUntil = Math.max(senderActionCooldownUntil, fbGlobalCooldownUntil);
+  }
   let strikes = 1;
   if (env.STATE) {
     try {
@@ -210,6 +242,11 @@ async function noteFbError(kind: string, res: Response, env?: Env, psid?: string
   return { code, subcode, restricted: false, cooldownUntil: 0 };
 }
 async function send(env: Env, psid: string, text: string) {
+  // Serialized: gate is re-checked inside the lock, so a concurrent
+  // waiting/reply pair makes exactly one Graph attempt on restriction.
+  return withFbGraphLock(() => sendLocked(env, psid, text));
+}
+async function sendLocked(env: Env, psid: string, text: string) {
   await loadFbRestriction(env);
   if (isSendRestricted(psid)) {
     // Restricted: do NOT call Facebook at all (retrying worsens it).
@@ -222,6 +259,9 @@ async function send(env: Env, psid: string, text: string) {
   if (rest) chunks.push(rest);
   let last: { ok: boolean; status: number; code?: number; subcode?: number; restricted?: boolean; cooldownUntil?: number; clone?: () => Response } = { ok: false, status: 0 };
   for (const chunk of chunks) {
+    if (isSendRestricted(psid)) {
+      return { ok: false, status: 400, code: 10, subcode: 1893063, restricted: true, cooldownUntil: fbCooldownUntil(psid) };
+    }
     const started = Date.now();
     try {
       const res = await fetch(GRAPH + '/me/messages', {
@@ -241,8 +281,11 @@ async function send(env: Env, psid: string, text: string) {
   return last;
 }
 async function senderAction(env: Env, psid: string, action: string) {
-  const now = Date.now();
+  return withFbGraphLock(() => senderActionLocked(env, psid, action));
+}
+async function senderActionLocked(env: Env, psid: string, action: string) {
   await loadFbRestriction(env);
+  const now = Date.now();
   if (now < senderActionCooldownUntil || isSendRestricted(psid)) { console.log('FBAPI skip', action, 'cooldown'); return; }
   const key = psid + ':' + action;
   // Minimum API volume: typing_on refresh 10s (indicator lasts ~20s, still
