@@ -1847,7 +1847,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, handleOtpResend, isOtpResendRequest, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, handleOtpResend, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
@@ -1952,7 +1952,10 @@ async function handleOtpReply(env: Env, psid: string, textRaw: string){
   await env.STATE.put('verified:'+psid+':'+normMobile(p.mobile),String(Date.now()),{expirationTtl:60*60*24*365});
   if(p.lead)p.lead.verified=true;
   let res=null; try{res=await insertLeadD1(env,p.lead,p.parsed);}catch (e: any){console.log('otp insert fail',e.message);}
-  const confirmMsg='ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। আপনার তথ্য সংরক্ষণ করা হয়েছে।';
+  const missAfterVerify=missingEssentialInfo(p.parsed||{},(p.lead&&p.lead.role)||'unknown');
+  const confirmMsg=(res&&res.status==='imported')||!missAfterVerify.length
+    ? 'ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। আপনার তথ্য সংরক্ষণ করা হয়েছে।'
+    : 'ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে।\n'+numberedMissingMsg(missAfterVerify);
   // Conversation only in session; verified state comes from
   // get_registration_data live + deterministic OTP guard (Ira rule).
   await appendSession(env, psid, 'assistant', confirmMsg);
@@ -1981,10 +1984,170 @@ function isOtpResendRequest(text: string){
   if(received&&!notReceived) return false;
   return true;
 }
+
+// Ira 2026-12-21: OTP trigger must NOT depend on full AI parse success.
+// AI does not call the OTP function; deterministic code does. When mobile
+// is format-valid + provider/customer intent clear + enough registration
+// context across history (service + location), or the user explicitly
+// asks for a code/resend with a known mobile, create pending OTP and
+// send via sendOtpSms even if aiParseLead is incomplete/null. Never
+// claim a code was sent unless sendOtpSms returns true (provider 202).
+function findMobileInText(text: unknown): string | null {
+  const all = bnDigits(String(text || '')).replace(/[\s-]/g, '').match(/(\+?880|0)1[3-9]\d{8}/g);
+  return all && all.length ? all[all.length - 1] : null;
+}
+function inferRoleFromConvo(convo: string): string {
+  const lower = String(convo || '').toLowerCase();
+  const provIdx = Math.max(...['সেবা দেবো','সেবা দেব','সেবা দিব','সেবা দিতে চাই','কাজ চাই','কাজ খুঁজছি','চাকরি চাই','চাকরি দরকার','মাসিক বেতন','seba dibo','seba debo','kaj chai','kaj khujchi','dite chai'].map(x => lower.lastIndexOf(x)));
+  const custIdx = Math.max(...['সেবা নেবো','সেবা নেব','সেবা নিব','সেবা নিতে চাই','সেবা দরকার','সেবা লাগবে','সার্ভিস দরকার','সার্ভিস লাগবে','seba nibo','seba nebo','service needed','i need'].map(x => lower.lastIndexOf(x)));
+  if (custIdx > provIdx && custIdx >= 0) return 'customer';
+  if (provIdx >= 0) return 'provider';
+  // Stating a profession / wanting a job = provider (Ira rule).
+  if (/(ড্রাইভার|ইলেকট্রিশিয়ান|প্লাম্বার|মিস্ত্রি|মেকানিক|কেয়ারগিভার|গৃহশিক্ষক|সিকিউরিটি গার্ড).{0,30}(চাকরি|কাজ|job)/.test(lower) ||
+      /(চাকরি|কাজ).{0,30}(ড্রাইভার|ইলেকট্রিশিয়ান|প্লাম্বার|মিস্ত্রি|মেকানিক)/.test(lower)) return 'provider';
+  return 'unknown';
+}
+const SERVICE_KEYWORDS: [RegExp, string][] = [
+  [/ড্রাইভ|গাড়ি চাল|গাড়ি চাল/, 'ড্রাইভার'], [/ইলেকট্রিশিয়ান|ইলেকট্রিক/, 'ইলেকট্রিশিয়ান'],
+  [/প্লাম্বার|স্যানিটারি/, 'প্লাম্বার'], [/এসি সার্ভিস|এসি মেরামত/, 'এসি সার্ভিস ও মেরামত'],
+  [/ফ্রিজ/, 'ফ্রিজ মেরামত'], [/রিং মিস্ত্রি/, 'রিং মিস্ত্রি'], [/ওয়েল্ডিং/, 'ওয়েল্ডিং'],
+  [/কেয়ারগিভার/, 'কেয়ারগিভার'], [/গৃহশিক্ষক|টিউটর/, 'গৃহশিক্ষক'],
+  [/সিকিউরিটি গার্ড|নিরাপত্তা প্রহরী/, 'সিকিউরিটি গার্ড'], [/মেকানিক/, 'মেকানিক'],
+  [/রং মিস্ত্রি|পেইন্টার/, 'রং মিস্ত্রি'], [/কাঠমিস্ত্রি|কার্পেন্টার/, 'কাঠমিস্ত্রি'],
+  [/রাজমিস্ত্রি/, 'রাজমিস্ত্রি'], [/বাবুর্চি|রান্না/, 'বাবুর্চি'], [/ক্লিনিং|পরিষ্কার/, 'ক্লিনিং'],
+];
+function serviceFromConvo(convo: string): string | null {
+  const labelled = String(convo || '').match(/সেবা[ঃ:]\s*([^\n]+)/);
+  if (labelled && labelled[1].trim()) return labelled[1].trim().slice(0, 80);
+  for (const [re, name] of SERVICE_KEYWORDS) if (re.test(convo)) return name;
+  return null;
+}
+async function deterministicParsedFromConvo(env: Env, convo: string, role: string, mobile: string): Promise<Row> {
+  const g = (re: RegExp) => { const x = String(convo || '').match(re); return x ? x[1].trim().slice(0, 120) : null; };
+  let district = g(/জেলা[ঃ:]\s*([^\n]+)/);
+  if (!district && env.DB) {
+    try {
+      const d = await env.DB.prepare('SELECT name_bn,name_en FROM districts').all();
+      for (const row of (d.results || [])) {
+        if (row.name_bn && convo.includes(row.name_bn)) { district = row.name_bn; break; }
+        if (row.name_en && new RegExp('\\b' + String(row.name_en).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(convo)) { district = row.name_bn; break; }
+      }
+    } catch {}
+  }
+  const det = extractKnownFields(convo);
+  return { role, name: g(/নাম[ঃ:]\s*([^\n]+)/), mobile, district,
+    upazila: g(/থানা[ঃ:]\s*([^\n]+)/), area: g(/(?:গ্রাম|এলাকা)[ঃ:]\s*([^\n]+)/),
+    address: null, service: serviceFromConvo(convo),
+    service_area: det.service_area || g(/কাজের এলাকা[ঃ:]\s*([^\n]+)/) || null,
+    experience: det.experience || g(/অভিজ্ঞতা[ঃ:]\s*([^\n]+)/),
+    note: det.note || null,
+    service_type: /চাকরি|মাসিক বেতন/.test(convo) ? 'job' : null,
+    places: [], place: null, urgent: false };
+}
+function missingEssentialInfo(parsed: Row, role: string): string[] {
+  const miss: string[] = [];
+  if (role === 'unknown') miss.push('আপনি সেবা দিবেন, নাকি সেবা নিবেন');
+  if (!parsed || !parsed.name) miss.push('নাম');
+  if (!parsed || !parsed.service) miss.push(role === 'customer' ? 'কোন সেবা নিবেন' : 'কোন সেবা দিবেন');
+  if (!parsed || !parsed.district) miss.push('জেলা');
+  if (!parsed || !parsed.upazila) miss.push('থানা');
+  if (!parsed || !parsed.area) miss.push('এলাকা/গ্রাম');
+  return miss;
+}
+function numberedMissingMsg(miss: string[]): string {
+  return 'রেজিস্ট্রেশন সম্পূর্ণ করতে এই তথ্যগুলো বাকি আছে:\n' +
+    miss.map((x, i) => '১২৩৪৫৬৭৮৯'[i] + '. ' + x).join('\n');
+}
+async function registrationContext(env: Env, psid: string, currentText: string) {
+  let hist: any[] = []; let lead: Row | null = null;
+  if (env.STATE) {
+    try { hist = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
+    try { lead = JSON.parse(await env.STATE.get('lead:' + psid) || 'null'); } catch {}
+  }
+  const userTexts = (Array.isArray(hist) ? hist.filter(h => h.role === 'user').map(h => h.content || '') : []);
+  const convo = [...userTexts, lead && lead.full_info ? String(lead.full_info) : '', String(currentText || '')]
+    .filter(Boolean).join('\n');
+  const mobile = findMobileInText(currentText) || findMobileInText(convo) ||
+    (lead && lead.mobile ? findMobileInText(lead.mobile) : null);
+  let role = inferRoleFromConvo(convo);
+  if (role === 'unknown' && lead && (lead.role === 'provider' || lead.role === 'customer')) role = lead.role;
+  const parsed = mobile ? await deterministicParsedFromConvo(env, convo, role, mobile) : null;
+  const enough = !!(mobile && role !== 'unknown' && parsed && parsed.service &&
+    (parsed.district || parsed.upazila || parsed.area));
+  return { convo, mobile, role, parsed, lead, enough,
+    missing: parsed ? missingEssentialInfo(parsed, role) : missingEssentialInfo({}, role) };
+}
+function explicitOtpCodeRequest(text: string): boolean {
+  const t = String(text || '').normalize('NFC');
+  return isOtpResendRequest(t) ||
+    /(কোড|otp|ওটিপি).{0,20}(পাঠান|পাঠাও|দিন|চাই|লাগবে)/i.test(t) ||
+    /(পাঠান|send).{0,20}(কোড|otp|code)/i.test(t);
+}
+// Strip any AI claim that a code was already sent; deterministic code
+// sends that notice itself only after sendOtpSms returns true (202).
+function guardCodeSentClaim(reply: string): string {
+  if (!reply) return reply;
+  const kept = String(reply).split('\n').filter(l =>
+    !/(কোড|otp|ওটিপি|sms).{0,40}(পাঠানো হয়েছে|পাঠিয়ে দিয়েছি|পাঠানো হলো)/i.test(l) &&
+    !/(code|sms).{0,30}(has been sent|was sent|sent to)/i.test(l));
+  const body = kept.join('\n').trim();
+  return body || 'ধন্যবাদ, আপনার তথ্য পেয়েছি।';
+}
+async function startOtpVerification(env: Env, psid: string, mobile: string, lead: Row, parsed: Row, opts: Row = {}): Promise<Row> {
+  const role = (lead && lead.role) || (parsed && parsed.role) || 'unknown';
+  const verifiedAt = env.STATE ? Number(await env.STATE.get('verified:' + psid + ':' + normMobile(mobile)) || 0) : 0;
+  if (verifiedAt && (role !== 'customer' || Date.now() - verifiedAt < 7 * 24 * 60 * 60 * 1000))
+    return { status: 'verified', sent: false };
+  let pendingOtp = null;
+  try { pendingOtp = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
+  if (pendingOtp && normMobile(pendingOtp.mobile) === normMobile(mobile) && Date.now() < pendingOtp.exp)
+    return { status: 'already_pending', sent: false };
+  if (!env.SMS_API_KEY) {
+    await failLog(env, 'sms_otp', { psid, error: 'sms_api_key_missing' });
+    await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+    return { status: 'no_key', sent: false };
+  }
+  if (!(await otpSendAllowed(env, psid, mobile))) {
+    await failLog(env, 'otp_rate_limit', { psid, error: 'daily_limit_initial' });
+    await send(env, psid, OTP_LIMIT_MSG);
+    return { status: 'rate_limited', sent: false };
+  }
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const pending = { mobile, hash: await otpHash(env, code, psid), exp: Date.now() + 2 * 60 * 1000,
+    attempts: 0, resends: 0, lastSent: Date.now(), lead, parsed };
+  if (env.STATE) await env.STATE.put('otp:' + psid, JSON.stringify(pending), { expirationTtl: 120 });
+  const sent = await sendOtpSms(env, mobile, code);
+  if (sent) {
+    await otpSendRecord(env, psid, mobile);
+    await send(env, psid, opts.resend
+      ? 'নতুন যাচাই কোড আবার SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।'
+      : 'আপনার মোবাইল নম্বরে ৬ সংখ্যার যাচাই কোড SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।');
+    return { status: 'sent', sent: true };
+  }
+  // Provider did not accept (no 202): no pending record, no sent claim.
+  if (env.STATE) await env.STATE.delete('otp:' + psid);
+  await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+  return { status: 'send_failed', sent: false };
+}
 async function handleOtpResend(env: Env, psid: string, text: string){
   if(!env.STATE||!isOtpResendRequest(text)) return false;
   let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
-  if(!p) return false;
+  if(!p){
+    // No pending OTP (first code never sent): explicit resend/not-received
+    // with a mobile known in session/history/lead creates the FIRST code.
+    // Never demand an exact phrase. No mobile known: ask only for it,
+    // numbered, and promise no code.
+    const ctx=await registrationContext(env,psid,text);
+    if(!ctx.mobile){await send(env,psid,numberedMissingMsg(['মোবাইল নম্বর']));return true;}
+    const svcKey=String((ctx.parsed&&ctx.parsed.service)||'service').toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g,'-').slice(0,40);
+    const lead: Row=(ctx.lead&&normMobile(ctx.lead.mobile||'')===normMobile(ctx.mobile))?ctx.lead:
+      {key:'lead:'+psid+':'+ctx.mobile+':'+ctx.role+':'+svcKey,psid,role:ctx.role,full_info:ctx.convo,mobile:ctx.mobile,at:new Date().toISOString()};
+    if(!lead.full_info) lead.full_info=ctx.convo;
+    const r=await startOtpVerification(env,psid,ctx.mobile,lead,ctx.parsed||{role:ctx.role,mobile:ctx.mobile});
+    if(r.status==='verified') await send(env,psid,'আপনার মোবাইল নম্বর আগেই যাচাই সম্পন্ন হয়েছে। নতুন করে OTP কোড লাগবে না।');
+    return true;
+  }
+
   if((p.resends||0)>=3){await send(env,psid,'অনেকবার কোড পাঠানো হয়েছে। অনুগ্রহ করে মোবাইল নম্বরটি ঠিক আছে কিনা যাচাই করে আবার পাঠান।');return true;}
   if(Date.now()-(p.lastSent||0)<60000){await send(env,psid,'অনুগ্রহ করে একটু অপেক্ষা করুন, SMS আসতে কিছুটা সময় লাগতে পারে। এক মিনিট পরও না এলে আবার জানান।');return true;}
   if(!(await otpSendAllowed(env,psid,p.mobile))){await failLog(env,'otp_rate_limit',{psid,error:'daily_limit_resend'});await send(env,psid,OTP_LIMIT_MSG);return true;}
@@ -2087,6 +2250,18 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       reply = WAITING_MSG;
     }
     reply = stripMarkdown(reply);
+    // Never claim a code was sent before deterministic OTP actually sends
+    // it (provider 202). Pending/verified state is the only exception.
+    try {
+      const earlyMobile = findMobileInText(history.filter(h => h.role === 'user').map(h => h.content || '').join('\n'));
+      let codeAlreadySent = false;
+      if (earlyMobile && env.STATE) {
+        let pend = null; try { pend = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
+        codeAlreadySent = !!(pend && normMobile(pend.mobile) === normMobile(earlyMobile) && Date.now() < pend.exp) ||
+          !!(await env.STATE.get('verified:' + psid + ':' + normMobile(earlyMobile)));
+      }
+      if (!codeAlreadySent) reply = guardCodeSentClaim(reply);
+    } catch {}
     if (waitingSent && !(history[history.length - 1] || {}).content?.includes(WAITING_MSG))
       history.push({ role: 'assistant', content: WAITING_MSG });
     if (reply !== WAITING_MSG) history.push({ role: 'assistant', content: reply });
@@ -2144,28 +2319,42 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     if(!parsedNow||!parsedNow.name){ const g=(re: RegExp)=>{const x=userConvo.match(re);return x?x[1].trim():null;};
       parsedNow={role:role==='unknown'?'provider':role,name:g(/নাম[ঃ:]\s*([^\n]+)/),mobile:m[0],district:g(/জেলা[ঃ:]\s*([^\n]+)/),upazila:g(/থানা[ঃ:]\s*([^\n]+)/),area:g(/(?:গ্রাম|এলাকা)[ঃ:]\s*([^\n]+)/),address:null,service:/ড্রাইভ|গাড়ি|গাড়ি/.test(userConvo)?'ড্রাইভার':g(/সেবা[ঃ:]\s*([^\n]+)/),service_area:g(/কাজ করতে চাই\s*\n?([^\n]+)/),experience:g(/অভিজ্ঞতা[ঃ:]\s*([^\n]+)/),note:g(/গাড়ি[ঃ:]\s*([^\n]+)/)||g(/গাড়ি[ঃ:]\s*([^\n]+)/),service_type:/চাকরি/.test(userConvo)?'job':'own_work',urgent:false};
     }
+    // Fill parser-missed fields deterministically from chat history so an
+    // incomplete/null AI parse does not block OTP (Ira 2026-12-21).
+    const detParsed = await deterministicParsedFromConvo(env, userConvo, role, m[0]);
+    if (parsedNow) for (const k of ['name','district','upazila','area','service','service_area','experience','note','service_type'])
+      if (!parsedNow[k] && detParsed[k]) parsedNow[k] = detParsed[k];
     const complete = parsedNow && parsedNow.name && parsedNow.district && (parsedNow.upazila || parsedNow.area) && parsedNow.service && parsedNow.role !== 'unknown';
     const singleFull = text.split('\n').filter(l => l.trim()).length >= 4;
-    if (!(complete || singleFull)) return;
     const leadRole = (parsedNow && parsedNow.role && parsedNow.role !== 'unknown') ? parsedNow.role : role;
-    if (leadRole === 'unknown') return;
+    // Enough context: clear intent + service + location across history,
+    // mobile format-valid. Explicit code/resend ask with known mobile
+    // also triggers, even if parse/registration is still incomplete.
+    const contextEnough = leadRole !== 'unknown' && !!(parsedNow && parsedNow.service) &&
+      !!(parsedNow && (parsedNow.district || parsedNow.upazila || parsedNow.area));
+    const explicitCode = explicitOtpCodeRequest(text);
+    if (!(complete || singleFull || contextEnough || explicitCode)) {
+      // Truly missing essential info: ask numbered missing list only
+      // (when mobile was just supplied or a code was asked for), and
+      // promise no code. Skip if AI reply already gave a numbered list.
+      if ((explicitCode || findMobileInText(text)) && !/^\s*[০-৯0-9]+[.।)]/m.test(reply)) {
+        const miss = missingEssentialInfo(parsedNow || {}, leadRole);
+        if (miss.length) await send(env, psid, numberedMissingMsg(miss));
+      }
+      return;
+    }
+    if (leadRole === 'unknown' && !explicitCode) return;
     const svcKey = String((parsedNow && parsedNow.service) || 'service').toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g, '-').slice(0, 40);
     const lead: Row = { key: 'lead:' + psid + ':' + m[0] + ':' + leadRole + ':' + svcKey, psid, role: leadRole, full_info: complete ? userConvo : text, mobile: m[0], at: new Date().toISOString() };
     if (env.STATE) { const leadVal = JSON.stringify(lead); await env.STATE.put(lead.key, leadVal); await env.STATE.put('lead:' + psid, leadVal); }
 
     // OTP gate: do not insert/count until mobile verified by SMS code.
+    // Deterministic trigger (context-enough/explicit above), independent
+    // of AI parse completeness; code-sent notice only on provider 202.
     const verifiedAt = env.STATE ? Number(await env.STATE.get('verified:'+psid+':'+normMobile(m[0]))||0) : 0;
     const verified = verifiedAt && (leadRole!=='customer' || Date.now()-verifiedAt < 7*24*60*60*1000);
-    if (!verified && env.SMS_API_KEY) {
-      let pendingOtp=null; try{pendingOtp=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
-      if (pendingOtp && normMobile(pendingOtp.mobile)===normMobile(m[0]) && Date.now()<pendingOtp.exp) return;
-      if (!(await otpSendAllowed(env,psid,m[0]))) { await failLog(env,'otp_rate_limit',{psid,error:'daily_limit_initial'}); await send(env,psid,OTP_LIMIT_MSG); return; }
-      const code = String(Math.floor(100000+Math.random()*900000));
-      const pending = {mobile:m[0],hash:await otpHash(env,code,psid),exp:Date.now()+2*60*1000,attempts:0,resends:0,lastSent:Date.now(),lead,parsed:parsedNow};
-      if (env.STATE) await env.STATE.put('otp:'+psid,JSON.stringify(pending),{expirationTtl:120});
-      const sent = await sendOtpSms(env,m[0],code);
-      if (sent) await otpSendRecord(env,psid,m[0]);
-      await send(env,psid,sent?'আপনার মোবাইল নম্বরে ৬ সংখ্যার যাচাই কোড SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।':'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+    if (!verified) {
+      await startOtpVerification(env, psid, m[0], lead, parsedNow);
       return;
     }
     lead.verified = !!verified;
@@ -2513,6 +2702,25 @@ export default {
       if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
       await emailModelErrors(env, [{ provider: 'TEST', model: 'test-model', stage: 'test', status: 0, latency_ms: 0, error: 'Test model error email from কাছের সেবা app. No AI used.' }]);
       return Response.json({ ok: true, email_api_configured: !!env.EMAIL_API_URL });
+    }
+    if (url.pathname === '/admin/test-sms' && req.method === 'POST') {
+      // Ira chaos test: real OTP SMS through implemented sendOtpSms path.
+      // Response/logs never contain code, key or mobile.
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      let body; try { body = await req.json(); } catch { return Response.json({ ok: false, sent: false }, { status: 400 }); }
+      let mobile = bnDigits(body?.mobile).replace(/[\s-]/g, '');
+      if (mobile.startsWith('+880')) mobile = '0' + mobile.slice(4);
+      else if (mobile.startsWith('880')) mobile = '0' + mobile.slice(3);
+      if (!/^01[3-9]\d{8}$/.test(mobile)) return Response.json({ ok: false, sent: false }, { status: 400 });
+      if (env.STATE) {
+        const guardKey = 'test-sms:' + await hmacHex(env.SYNC_TOKEN, 'test-sms:' + mobile);
+        if (await env.STATE.get(guardKey)) return Response.json({ ok: false, sent: false }, { status: 429 });
+        await env.STATE.put(guardKey, '1', { expirationTtl: 10 * 60 });
+      }
+      const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const sent = await sendOtpSms(env, mobile, code);
+      return Response.json({ ok: sent, sent }, { status: sent ? 200 : 502 });
     }
     if (url.pathname === '/admin/sync-conversations' && req.method === 'POST') {
       // Background sync: 202 immediately (live cap-25 run hit Cloudflare
