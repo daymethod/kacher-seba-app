@@ -633,7 +633,7 @@ async function handlePlaceActualReply(env: Env, psid: string, text: string) {
   return true;
 }
 // ---- AI waiting retries: keep-waiting message, retry every 20 min, max 3 ----
-const WAITING_MSGS = ['I have received your message. Please wait a moment...', 'Please wait for a while, your reply is being prepared...', 'Please wait a little longer, we are sending your reply...'];
+const WAITING_MSGS = ['I have received your message. Please wait a moment ...', 'Please wait for a while, your reply is being prepared ...', 'Please wait a little longer, we are sending your reply ...'];
 const WAITING_MSG = WAITING_MSGS[0];
 const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন — আপনি সেবা দিবেন নাকি সেবা নিবেন, আর কোন সেবা দরকার বা দেন, তা জানালেই আমরা সাহায্য করবো।';
 async function scheduleAiRetry(env: Env, psid: string, text: string) {
