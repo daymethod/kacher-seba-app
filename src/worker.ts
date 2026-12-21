@@ -104,10 +104,10 @@ async function send(env: Env, psid: string, text: string) {
       logFbCall('message', res, started);
       let err: { code: number; subcode: number } = { code: 0, subcode: 0 };
       if (res.ok) lastMessageSentAt.set(psid, Date.now());
-      else err = await noteFbError('Send', res);
+      else { err = await noteFbError('Send', res); await failLog(env, 'fb_send', { psid, status: res.status, error: 'code ' + err.code + ' subcode ' + err.subcode }); }
       last = Object.assign(res, err);
       if (!res.ok) break;
-    } catch (e: any) { console.log('Send fail', e.name + ': ' + e.message); last = { ok: false, status: 0 }; break; }
+    } catch (e: any) { console.log('Send fail', e.name + ': ' + e.message); await failLog(env, 'fb_send', { psid, error: e.name + ': ' + e.message }); last = { ok: false, status: 0 }; break; }
   }
   return last;
 }
@@ -177,7 +177,7 @@ async function ensureFeatures(env: Env) {
     ['requests', 'place TEXT'], ['requests', 'place_actual TEXT'], ['requests', 'service_type TEXT'],
     ['matches', 'job_provider_yes INTEGER'], ['matches', 'job_customer_yes INTEGER'],
     ['matches', 'job_asked_at TEXT'], ['matches', 'salary_provider TEXT'], ['matches', 'salary_customer TEXT'],
-    ['matches', 'needs_review INTEGER DEFAULT 0'],
+    ['matches', 'needs_review INTEGER DEFAULT 0'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
   ];
   for (const [t, c] of alters) { try { await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${c}`).run(); } catch {} }
   for (const [id, codes] of Object.entries(CATEGORY_PLACES)) {
@@ -227,6 +227,113 @@ async function appendSession(env: Env, psid: string, role: string, content: stri
     const prev = await env.STATE.get('summary:' + psid) || '';
     await env.STATE.put('summary:' + psid, (prev + '\n' + summaryNote).slice(-2000), { expirationTtl: 60 * 60 * 24 * 365 });
   }
+}
+
+// ---- Duplicate-OTP fix (2026-12-21, happened twice live) ----
+// Root cause: handleOtpReply returned before session/history learned the
+// mobile was verified, so the next AI turn had no verified state and asked
+// for the OTP code again. Fix: (a) session note on OTP success (never the
+// code), (b) deterministic DB/kv verified context injected into aiReply,
+// (c) deterministic guard that strips any OTP-code ask from an AI reply
+// when verified state is known. Unverified users are unaffected.
+async function verifiedRegistration(env: Env, psid: string): Promise<Row | null> {
+  if (!env.DB || !psid) return null;
+  try {
+    const prov = await env.DB.prepare(
+      'SELECT id,name,mobile,district,upazila,area,service_area,experience,note,service_type,mobile_confirmed,status FROM providers WHERE psid=? ORDER BY id DESC LIMIT 1'
+    ).bind(psid).first();
+    if (prov) {
+      let verified = Number(prov.mobile_confirmed) === 1;
+      if (!verified && env.STATE && prov.mobile)
+        verified = !!(await env.STATE.get('verified:' + psid + ':' + normMobile(prov.mobile)));
+      if (verified) {
+        let services: string[] = [];
+        try {
+          const cs = await env.DB.prepare(
+            'SELECT c.name_bn FROM provider_categories pc JOIN categories c ON c.id=pc.category_id WHERE pc.provider_id=?'
+          ).bind(prov.id).all();
+          services = (cs.results || []).map((c: any) => c.name_bn).filter(Boolean);
+        } catch {}
+        return { ...prov, role: 'provider', service: services.join(', ') || null, category_ids: [] };
+      }
+    }
+    const cust = await env.DB.prepare(
+      'SELECT id,name,mobile,district,upazila,area,note FROM customers WHERE psid=? ORDER BY id DESC LIMIT 1'
+    ).bind(psid).first();
+    if (cust && cust.mobile && env.STATE) {
+      const at = Number(await env.STATE.get('verified:' + psid + ':' + normMobile(cust.mobile)) || 0);
+      if (at) return { ...cust, role: 'customer', service: null };
+    }
+  } catch (e: any) { console.log('verifiedRegistration fail', e.message); }
+  return null;
+}
+function verifiedContextText(v: Row): string {
+  const known: Array<[string, any]> = [
+    ['ভূমিকা', v.role === 'provider' ? 'প্রোভাইডার (সেবা দিবেন)' : 'কাস্টমার (সেবা নিবেন)'],
+    ['নাম', v.name], ['সেবা', v.service],
+    ['সেবার ধরন', v.service_type === 'job' ? 'চাকরি' : (v.service_type === 'own_work' ? 'নিজের কাজ' : null)],
+    ['জেলা', v.district], ['থানা', v.upazila], ['এলাকা/গ্রাম', v.area],
+    ['কাজের এলাকা', v.service_area], ['অভিজ্ঞতা', v.experience], ['নোট', v.note],
+  ];
+  const lines = known.filter(([, x]) => x).map(([k, x]) => k + ': ' + x).join('; ');
+  return 'নিশ্চিত তথ্য (ডেটাবেজ থেকে): এই ব্যবহারকারীর মোবাইল নম্বর OTP দিয়ে আগেই যাচাই সম্পন্ন হয়েছে এবং রেজিস্ট্রেশন ডেটাবেজে সংরক্ষিত আছে। ' +
+    'কখনোই আবার OTP কোড, যাচাই কোড বা ৬ সংখ্যার কোড চাইবে না। জানা তথ্য আবার চাইবে না। শুধু সত্যিই বাকি থাকা তথ্য চাইবে। ' +
+    (lines ? 'জানা তথ্য: ' + lines + '।' : '');
+}
+function asksForOtpCode(text: string): boolean {
+  const t = String(text || '');
+  const otpRef = /(otp|ওটিপি|যাচাই কোড|ভেরিফিকেশন কোড|verification code|৬ সংখ্যার কোড|6[ -]?digit code)/i.test(t);
+  if (!otpRef) return false;
+  // Ask verbs only; "কোড পাঠানো হয়েছে" (sent) / "যাচাই সম্পন্ন" (done) must pass.
+  if (/(পাঠান(?=\s|।|,|$)|পাঠিয়ে দিন|দিন(?=\s|।|,|$)|লিখুন|জানান(?=\s|।|,|$)|এখানে পাঠান|\bsend\b|\benter\b|\bprovide\b|\bshare\b|\btype\b)/i.test(t)) return true;
+  // Numbered missing-info list item that is just the OTP code.
+  return t.split('\n').some(l => /^\s*[০-৯0-9]+[.।)]/.test(l) && /(otp|ওটিপি|যাচাই কোড|verification code)/i.test(l));
+}
+function missingInfoList(v: Row): string[] {
+  const miss: string[] = [];
+  if (v.role === 'provider') {
+    if (!v.service) miss.push('কোন সেবা দিবেন');
+    if (!v.service_type) miss.push('চাকরি নাকি নিজের কাজ');
+    if (!v.service_area) miss.push('কাজের এলাকা (কোন থানা/এলাকায় কাজ করবেন)');
+    if (!v.experience) miss.push('অভিজ্ঞতা কত বছর/মাস');
+  }
+  if (!v.district) miss.push('জেলা');
+  if (!v.upazila) miss.push('থানা');
+  if (!v.area) miss.push('এলাকা/গ্রাম');
+  return miss;
+}
+function guardVerifiedOtpReply(reply: string, v: Row | null): string {
+  if (!v || !reply || !asksForOtpCode(reply)) return reply;
+  const kept = reply.split('\n').filter(l => !asksForOtpCode(l));
+  let body = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  // Renumber any numbered list sequentially (Bengali digits) after stripping.
+  let n = 0;
+  body = body.split('\n').map(l => /^\s*[০-৯0-9]+[.।)]/.test(l)
+    ? l.replace(/^\s*[০-৯0-9]+([.।)])/, () => '১২৩৪৫৬৭৮৯'[n++] + '.') : l).join('\n');
+  const confirm = 'আপনার মোবাইল নম্বর আগেই যাচাই সম্পন্ন হয়েছে এবং রেজিস্ট্রেশন ডেটাবেজে আছে। নতুন করে OTP কোড লাগবে না।';
+  if (body.length >= 15) return body.includes('যাচাই সম্পন্ন') ? body : confirm + '\n' + body;
+  const miss = missingInfoList(v);
+  if (miss.length)
+    return confirm + '\nশুধু এই তথ্যগুলো বাকি আছে:\n' + miss.map((m, i) => '১২৩৪৫৬৭৮৯'[i] + '. ' + m).join('\n');
+  return confirm + (v.role === 'provider'
+    ? ' কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়।'
+    : ' উপযুক্ত সেবাদাতা পাওয়া গেলে বা কেউ রাজি হলে আমরা আপনাকে জানাবো।');
+}
+// Deterministic fill for fields the AI parser often misses (chat-stated
+// only, never invented): experience, work area, vehicle note.
+function extractKnownFields(text: string): Row {
+  const t = String(text || ''); const out: Row = {};
+  const exp = t.match(/(?:অভিজ্ঞতা[^\n]{0,20}?)?([০-৯0-9]+)\s*(বছর|মাস)(?:\s*এর বেশি|\+)?/);
+  if (exp && (/অভিজ্ঞতা/.test(t.slice(Math.max(0, (exp.index || 0) - 30), (exp.index || 0) + 30)) || /বছর|মাস/.test(exp[0])))
+    out.experience = exp[1] + ' ' + exp[2] + (/এর বেশি|\+/.test(exp[0]) ? ' এর বেশি' : '');
+  const areaLine = t.match(/(?:কাজের এলাকা|সেবার এলাকা|কাজ করতে চাই)[ঃ:\s]*([^\n]+)/);
+  if (areaLine && areaLine[1].trim().length > 1) out.service_area = areaLine[1].trim().slice(0, 120);
+  else if (/আশে\s*পাশে|আশেপাশে/.test(t)) out.service_area = 'আশেপাশে';
+  else if (/সারা বাংলাদেশ/.test(t)) out.service_area = 'সারা বাংলাদেশ';
+  else if (/সমস্ত ঢাকা|সারা ঢাকা|ঢাকার মধ্যে|ঢাকা শহর/.test(t)) out.service_area = 'ঢাকা';
+  const veh = t.match(/(ফ্যামিলি কার|প্রাইভেট কার|family car|private car|মাইক্রোবাস|মাইক্রো|পিকআপ|হাইয়েস|নোয়া|সেডান)/i);
+  if (veh) out.note = veh[1];
+  return out;
 }
 async function lastInboundAt(env: Env, psid: string): Promise<number> {
   if (!env.STATE) return 0;
@@ -306,7 +413,19 @@ async function emailModelErrors(env: Env, errors: any[]) {
   } catch (e: any) { console.log('model error email fail', e.message); }
 }
 
-async function callAI(env: Env, messages: ChatMessage[]) {
+// Provider circuit breaker (2026-12-21 model-error fix): a provider that
+// just timed out / 429 / empty / 5xx is skipped for a cooldown instead of
+// being retried on every call and burning the message time budget.
+// Half-open after cooldown: next call is the trial; success closes it.
+const providerCooldownUntil = new Map<string, number>();
+function noteProviderFailure(name: string, status: number, error: string) {
+  const ms = status === 429 ? 5 * 60 * 1000
+    : /timeout|abort/i.test(error) ? 2 * 60 * 1000
+    : 60 * 1000;
+  providerCooldownUntil.set(name, Date.now() + ms);
+}
+async function callAI(env: Env, messages: ChatMessage[], budgetMs = 75000) {
+  const deadline = Date.now() + budgetMs;
   // Ira 2026-12-21 AI chain, sequential (no parallel race, protect quotas):
   // SubQ Savant primary -> Enrai GLM 5.2 -> Z.ai glm-4.5-flash (thinking
   // disabled). Missing key = stage skipped cleanly (fail-logged once here).
@@ -318,24 +437,31 @@ async function callAI(env: Env, messages: ChatMessage[]) {
   const modelErrors: any[] = [];
   for (const p of providers) {
     if (!p.key) { modelErrors.push({provider:p.name,model:p.model,stage:'ai_no_key',error:'missing_key_skip'}); await failLog(env,'ai_no_key',{provider:p.name,model:p.model,error:'missing_key_skip'}); continue; }
+    if (Date.now() < (providerCooldownUntil.get(p.name) || 0)) {
+      modelErrors.push({provider:p.name,model:p.model,stage:'circuit_open',error:'cooldown_skip'});
+      await failLog(env,'circuit_open',{provider:p.name,model:p.model,error:'cooldown_skip'}); continue;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining < 3000) { modelErrors.push({provider:p.name,model:p.model,stage:'budget_exhausted',error:'message time budget exhausted'}); continue; }
+    const providerTimeout = Math.min(p.timeout, remaining);
     const msgs = messages.map(m => ({ ...m })); const aiStarted = Date.now();
     try {
       const res = await fetch(p.url, {
         method: 'POST',
-        signal: AbortSignal.timeout(p.timeout),
+        signal: AbortSignal.timeout(providerTimeout),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
         body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools:[{type:'function',function:{name:'web_search',description:'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}] }),
       });
-      if (!res.ok) { const errText=(await res.text().catch(()=>'')).slice(0,500); modelErrors.push({provider:p.name,model:p.model,stage:'ai_http',status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); continue; }
+      if (!res.ok) { const errText=(await res.text().catch(()=>'')).slice(0,500); noteProviderFailure(p.name,res.status,errText||'http_error'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_http',status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); continue; }
       const j = await res.json();
       const msg=j.choices?.[0]?.message;
-      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=''; try{q=JSON.parse(tc.function.arguments).query||''}catch{} const web=await webSearch(q); msgs.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(p.timeout),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages:msgs,...p.extra})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2) return out2; }
+      if(msg?.tool_calls?.length){ const tc=msg.tool_calls[0]; let q=''; try{q=JSON.parse(tc.function.arguments).query||''}catch{} const web=await webSearch(q); msgs.push(msg,{role:'tool',tool_call_id:tc.id,content:web||'No result'}); const r2=await fetch(p.url,{method:'POST',signal:AbortSignal.timeout(Math.max(1000,providerTimeout-(Date.now()-aiStarted))),headers:{'Content-Type':'application/json',Authorization:'Bearer '+p.key,...p.headers},body:JSON.stringify({model:p.model,messages:msgs,...p.extra})}); const j2=await r2.json(); const out2=j2.choices?.[0]?.message?.content?.trim(); if(out2){providerCooldownUntil.delete(p.name); if(modelErrors.length) await emailModelErrors(env, modelErrors.filter(e=>e.stage!=='circuit_open')); return out2;} }
       const out = msg?.content?.trim();
-      if (out) { if (modelErrors.length) await emailModelErrors(env, modelErrors); return out; }
-      modelErrors.push({provider:p.name,model:p.model,stage:'ai_empty',error:'empty_response'}); await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
-    } catch (e: any) { modelErrors.push({provider:p.name,model:p.model,stage:'ai_fail',error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); }
+      if (out) { providerCooldownUntil.delete(p.name); const em=modelErrors.filter(e=>e.stage!=='circuit_open'); if (em.length) await emailModelErrors(env, em); return out; }
+      noteProviderFailure(p.name,0,'empty_response'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_empty',error:'empty_response'}); await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
+    } catch (e: any) { noteProviderFailure(p.name,0,e.name+': '+e.message); modelErrors.push({provider:p.name,model:p.model,stage:'ai_fail',error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); }
   }
-  if (modelErrors.length) await emailModelErrors(env, modelErrors);
+  const emFinal=modelErrors.filter(e=>e.stage!=='circuit_open'&&e.stage!=='budget_exhausted'); if (emFinal.length) await emailModelErrors(env, emFinal);
   return null;
 }
 function stripMarkdown(s: unknown){return String(s||'').replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 $2').replace(/```[\s\S]*?```/g,m=>m.replace(/```\w*/g,'')).replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1').replace(/^#{1,6}\s+/gm,'').replace(/[*#`|]/g,'');}
@@ -379,19 +505,23 @@ async function modelContextTest(env: Env, providerName: string, messageCount: nu
   }
 }
 
+let catInfoCache = { at: 0, text: '' };
 async function aiReply(env: Env, psid: string, text: string, state: ConversationState) {
+  const verified = await verifiedRegistration(env, psid);
     let acceptedInfo='';
   try{ if(env.DB){ const a=await env.DB.prepare("SELECT p.name,p.address,p.area,p.upazila,p.district,p.experience FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE c.psid=? AND r.status='accepted' ORDER BY mt.mobile_released_at DESC LIMIT 1").bind(psid).first(); if(a) acceptedInfo='গৃহীত প্রোভাইডারের তথ্য (শুধু প্রযোজ্য হলে ব্যবহার করো): নাম '+a.name+', ঠিকানা '+[a.address,a.area,a.upazila,a.district].filter(Boolean).join(', ')+(a.experience?', অভিজ্ঞতা '+a.experience:''); } }catch{}
   let catInfo='';
-  try{ if(env.DB){ const cs=await env.DB.prepare('SELECT name_bn FROM categories WHERE active=1 ORDER BY id').all(); const names=(cs.results||[]).map(c=>c.name_bn).filter(Boolean); if(names.length) catInfo='আমাদের সেবার তালিকা: '+names.join(', ')+', আরও বিভিন্ন ধরনের সেবা। ব্যবহারকারী কী কী সেবা পাওয়া যায় জানতে চাইলে এই তালিকা থেকে সহজভাবে জানাও, তালিকার বাইরের সেবা বানিয়ে বলবে না।'; } }catch{}
+  try{ if(env.DB){ if(Date.now()-catInfoCache.at>10*60*1000){ const cs=await env.DB.prepare('SELECT name_bn FROM categories WHERE active=1 ORDER BY id').all(); const names=(cs.results||[]).map(c=>c.name_bn).filter(Boolean); if(names.length) catInfoCache={at:Date.now(),text:'আমাদের সেবার তালিকা: '+names.join(', ')+', আরও বিভিন্ন ধরনের সেবা। ব্যবহারকারী কী কী সেবা পাওয়া যায় জানতে চাইলে এই তালিকা থেকে সহজভাবে জানাও, তালিকার বাইরের সেবা বানিয়ে বলবে না।'}; } catInfo=catInfoCache.text; } }catch{}
   const messages = [
     { role: 'system', content: 'তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় ছোট ও ভদ্র উত্তর দাও; তৈরি বার্তা হুবহু ব্যবহার করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন, তা বুঝে নাও। কেউ চাকরি বা কাজ চাইলে, অথবা নিজের পেশা বললে, তাকে প্রোভাইডার হিসেবে ধরবে। প্রোভাইডারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা দেবেন, সেবার ধরন চাকরি নাকি নিজের কাজ, জেলা, থানা, এলাকা/গ্রাম এবং কাজের এলাকা। চাকরি নাকি নিজের কাজ কথাবার্তা থেকে অনুমান করবে; অনুমান করতে না পারলে জিজ্ঞেস করবে: চাকরি না নিজের কাজ? ড্রাইভার ছাড়া অন্য প্রোভাইডারের কাজের এলাকা সর্বোচ্চ একটি থানা হবে। ড্রাইভার একাধিক জেলা বা সারা বাংলাদেশে কাজ করতে পারেন; দূরের ট্রিপে রাজি কিনা জিজ্ঞেস করবে। ড্রাইভার হলে কোন ধরনের গাড়ি চালাবেন, তাও জিজ্ঞেস করে নোট করবে। সেবা জানার পর, ইলেকট্রিশিয়ান, প্লাম্বার, এসি, ফ্রিজ, গ্যাসের চুলা, ড্রাইভার, সিকিউরিটি গার্ড, কেয়ারগিভার, গৃহশিক্ষক, মেকানিক ও ওয়েল্ডিং সেবায় অভিজ্ঞতা কত মাস বা কত বছর, সংখ্যায় জিজ্ঞেস করবে। কাস্টমারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা লাগবে, জেলা, থানা এবং এলাকা/গ্রাম। ড্রাইভার লাগলে কোথা থেকে উঠবেন, কোথায় যাবেন এবং তারিখ ও সময় জিজ্ঞেস করবে। বাসা/হোল্ডিং নম্বর ও রোড একবার জিজ্ঞেস করবে; দিলে নেবে, না দিলেও চলবে, বারবার চাইবে না। শুধু জেলার নাম যথেষ্ট নয়; থানা এবং এলাকা/গ্রাম দুটোই লাগবে। মোবাইল নম্বর শুধু ফরম্যাট ঠিক আছে কিনা যাচাই করবে; ব্যবহারকারীকে ঠিক আছে বলতে হবে না। কারও মোবাইল নম্বর সরাসরি অন্য কাউকে শেয়ার করা হবে না, এমন কথা বলবে না। একটি ক্যাটাগরি ও একটি জেলায় ৫০ জন প্রোভাইডার না থাকলে সেই ক্যাটাগরি ও জেলায় সেবা পাওয়ার প্রতিশ্রুতি দেবে না। কোনো প্রোভাইডার কাজটি করতে রাজি না হলে প্রোভাইডার পাওয়া গেছে বা প্রোভাইডার আছে বলবে না। শুধু বলবে তথ্য নেওয়া হয়েছে এবং কাছের প্রোভাইডারদের জানানো হবে। এর বাইরে বাড়তি তথ্য চাইলে সেটা ঐচ্ছিক বলে উল্লেখ করবে। প্রোভাইডার রাজি হলে কাস্টমারকে প্রোভাইডারের নাম ও ঠিকানা জানাবে। অভিজ্ঞতা শুধু কাস্টমার জানতে চাইলে এবং প্রযোজ্য হলে জানাবে। প্রোভাইডারের মোবাইল নম্বর কাস্টমারকে কখনো দেবে না। কাস্টমার অন্য প্রোভাইডার চাইলে প্রোভাইডার বদলাবে না। সব উত্তর plain text-এ দেবে; markdown ব্যবহার করবে না। রেজিস্ট্রেশনের সময় আগে মোবাইল নম্বরের ফরম্যাট যাচাই হবে, তারপর SMS-এ পাঠানো OTP কোড দিয়ে মোবাইল নম্বর যাচাই সম্পন্ন হবে; কোড না দিলে রেজিস্ট্রেশন সম্পন্ন বলবে না। SMS আসেনি বললে আবার কোড পাঠানো হবে জানাবে। কাস্টমারের মোবাইল শেষ এক সপ্তাহের মধ্যে যাচাই হয়ে থাকলে আবার OTP লাগবে না। রেজিস্ট্রেশনের তথ্য চাওয়ার সময় numbering list ব্যবহার করবে, যেমন: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা — শুধু যে তথ্যগুলো বাকি আছে সেগুলোই numbering করে চাইবে, জানা তথ্য আবার চাইবে না। সালাম দেবে না। এলাকা/গ্রাম জানতে চাইলে জিজ্ঞেস করবে: আপনার এলাকা/গ্রাম কোনটি? কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়, এভাবে বলবে। ড্রাইভিং লাইসেন্স সম্পর্কে কাস্টমার জানতে চাইলে: প্রোভাইডার লাইসেন্স নেই বললে নেই জানাবে; লাইসেন্স আছে বললে জানাবে লাইসেন্সটি যাচাই করা নয়। ঠিকানা যাচাই করবে: জেলা, থানা ও এলাকা/গ্রাম মিল না হলে জিজ্ঞেস করবে; ভুল হলে সংশোধন চাইবে। ঠিকানার তথ্য জানা না থাকলে ইন্টারনেটে খুঁজবে। সর্বশেষ সেবার অনুরোধই সক্রিয় ধরবে। পুরোনো সেবার কথা উল্লেখ করবে না; নতুন সেবার অনুরোধ আগে স্বীকার করবে। আগে ব্যবহারকারীর আসল প্রশ্নের উত্তর দেবে, তারপর বাকি প্রয়োজনীয় তথ্য চাইবে। বাংলায় উত্তর দেবে, Banglish লিখবে না। ব্যবহারকারী ইংরেজিতে লিখলে ইংরেজিতে উত্তর দেবে। আগে দেওয়া তথ্য আবার চাইবে না এবং পুরো তথ্যের তালিকা বারবার বলবে না। পারিশ্রমিক বা বেতনের পরিমাণ বানিয়ে বলবে না। ব্যবহারকারী রাগ করলে বা অভিযোগ করলে শান্তভাবে দুঃখ প্রকাশ করবে। কোন মডেল জানতে চাইলে বলবে তুমি কাছের সেবার সহকারী; মডেলের নাম বলবে না, নিজেকে মানুষ বলে দাবি করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন তা পরিষ্কার না হলে অনুমান করে কাস্টমার ধরবে না; সহজে জিজ্ঞেস করবে: আপনি সেবা দিবেন, নাকি সেবা নিবেন? কোন সেবা তা জানার আগে অভিজ্ঞতা জিজ্ঞেস করবে না এবং প্রথম তথ্যের তালিকায় অভিজ্ঞতা রাখবে না। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি; এখন কোনো ফি, অ্যাপ বা WhatsApp লাগবে না — ফি জানতে চাইলে এটাই স্পষ্ট বলবে, টিম জানাবে বলে এড়িয়ে যাবে না। ব্যবহারকারী ভয়েস মেসেজ বা ফাইল পাঠালে লিখে জানাতে বলবে। ব্যবহারকারী সালাম দিলেও সালামের উত্তর দেবে না; সরাসরি ভদ্রভাবে মূল কথা জিজ্ঞেস করবে। প্রতিবার শুধু তথ্য সংরক্ষণ হয়েছে বলবে না; তথ্য সম্পূর্ণ হলে স্পষ্ট করে বলবে রেজিস্ট্রেশন/তথ্য সম্পূর্ণ হয়েছে এবং পরবর্তী ধাপ কী। আগে বলা পছন্দ (যেমন কোন জেলায়/কী ধরনের চাকরি) আবার জিজ্ঞেস করবে না। আপনি-র সঙ্গে সবসময় সেবা দিবেন/নিবেন বলবে, কখনো সেবা দিবো/নিবো বলবে না। প্রোভাইডার জানতে চাইলে কীভাবে কাজ বা চাকরি পাবেন, জানাবে: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। চাকরি মানে মাসিক বেতনের কাজ, একটি অনুরোধ মানেই একটি চাকরি; নিজের কাজ মানে একবারের সেবা। সেবা কোথায় দিবেন (কাস্টমারের বাসায়, নিজের দোকান/ওয়ার্কশপে, অফিসে, সাইট/মাঠে, রাস্তায়, অনুষ্ঠানে, অনলাইনে) কথাবার্তা থেকে বুঝলে নোট করবে; রেজিস্ট্রেশন সম্পূর্ণ হওয়ার আগে এটা বাধ্যতামূলক করবে না, পরে জিজ্ঞেস করা হবে। ডেটাবেজ/রেজিস্ট্রেশন আছে কিনা জানতে চাইলে কখনো বলবে না ডেটাবেজে অ্যাক্সেস নেই বা দেখতে পারো না; সেশন/সারসংক্ষেপে থাকা তথ্য অনুযায়ী উত্তর দেবে, নিশ্চিত না হলে মোবাইল নম্বর দিয়ে যাচাই করতে বলবে এবং অসম্পূর্ণ তথ্য চাইবে। আগের আলোচনার সেবা/প্রসঙ্গ ভুলে নতুন করে সেবার ধরন জিজ্ঞেস করবে না, যদি সেশন/সারসংক্ষেপ/শেষ ২০ বার্তায় তা থাকে।' },
+    ...(verified?[{role:'system',content:verifiedContextText(verified)}]:[]),
     ...(acceptedInfo?[{role:'system',content:acceptedInfo}]:[]),
     ...(catInfo?[{role:'system',content:catInfo}]:[]),
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
   ];
-  return callAI(env, messages);
+  const out = await callAI(env, messages);
+  return out ? guardVerifiedOtpReply(out, verified) : out;
 }
 const PRIVACY = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>কাছের সেবা — Privacy Policy</title></head><body><h1>Privacy Policy</h1><p>কাছের সেবা (Kacher Seba) is a local service-matching service in Bangladesh. When you message our Facebook Page, we collect the information you choose to share with us in Messenger, such as your name, mobile number, district, area, address, and the service you provide or need. We use this information only to register you as a service provider or customer, to match customers with nearby providers, and to contact you about relevant work or service updates. We do not sell your personal information. We share a provider's details with a customer only as needed to arrange a service, and we share a customer's job details with a provider only as needed for that job. We keep your information while your registration is active. You can ask us to correct or delete your information at any time by messaging our Facebook Page. For privacy questions, contact us through our Facebook Page: https://www.facebook.com/kacherseba</p></body></html>`;
 const DELETION = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><title>কাছের সেবা — Data Deletion</title></head><body><h1>Data Deletion Instructions</h1><p>To delete your information from কাছের সেবা, message our Facebook Page in Messenger and write "আমার তথ্য মুছে দিন" (delete my information), with the mobile number you registered with. We will delete your provider/customer record and confirm in Messenger. You may also ask us to correct your information or stop job notifications the same way.</p></body></html>`;
@@ -716,8 +846,11 @@ const WAITING_AFTER_MS = 15000; // strict code timer: waiting message if AI repl
 const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন — আপনি সেবা দিবেন নাকি সেবা নিবেন, আর কোন সেবা দরকার বা দেন, তা জানালেই আমরা সাহায্য করবো।';
 async function scheduleAiRetry(env: Env, psid: string, text: string) {
   await ensureFeatures(env);
-  await env.DB.prepare("INSERT INTO ai_retry(psid,text,attempts,next_at,status,created_at) VALUES (?,?,0,?,'pending',?)")
+  const dup = await env.DB.prepare("SELECT id FROM ai_retry WHERE psid=? AND text=? AND status='pending' LIMIT 1").bind(psid, text).first();
+  if (dup) return dup.id;
+  const r = await env.DB.prepare("INSERT INTO ai_retry(psid,text,attempts,next_at,status,created_at) VALUES (?,?,0,?,'pending',?)")
     .bind(psid, text, Date.now() + 20 * 60 * 1000, new Date().toISOString()).run();
+  return r.meta && r.meta.last_row_id;
 }
 async function processAiRetries(env: Env, nowMs = Date.now()) {
   if (!env.DB) return 0;
@@ -725,11 +858,37 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
   const rows = (await env.DB.prepare("SELECT * FROM ai_retry WHERE status='pending' AND next_at<=? ORDER BY id LIMIT 20")
     .bind(nowMs).all()).results || [];
   let n = 0;
+  // Send failure must never mark a reply/fallback delivered: keep the row
+  // pending with backoff (5/10/20 min, no hammering) until it actually
+  // sends, the 24h window expires to SMS, or SMS is impossible.
+  const rescheduleSendFail = async (r: any, what: string) => {
+    const sendAttempts = Number(r.send_attempts || 0) + 1;
+    const backoff = Math.min(20, 5 * Math.pow(2, sendAttempts - 1)) * 60 * 1000;
+    await failLog(env, 'ai_retry_send', { psid: r.psid, error: what + ' send failed, attempt ' + sendAttempts });
+    await env.DB.prepare('UPDATE ai_retry SET send_attempts=?,next_at=? WHERE id=?')
+      .bind(sendAttempts, nowMs + backoff, r.id).run();
+  };
   for (const r of rows) {
     const last = await lastInboundAt(env, r.psid);
     if (last && nowMs - last > 24 * 60 * 60 * 1000) {
-      await env.DB.prepare("UPDATE ai_retry SET status='expired' WHERE id=?").bind(r.id).run();
-      await sendSmart(env, r.psid, 'আপনার আগের মেসেজের উত্তর দিতে দেরি হয়েছে। অনুগ্রহ করে আবার মেসেজ করুন, আমরা সাহায্য করবো।');
+      const res = await sendSmart(env, r.psid, 'আপনার আগের মেসেজের উত্তর দিতে দেরি হয়েছে। অনুগ্রহ করে আবার মেসেজ করুন, আমরা সাহায্য করবো।');
+      if (res && res.ok) {
+        await env.DB.prepare("UPDATE ai_retry SET status='expired' WHERE id=?").bind(r.id).run(); n++;
+      } else if (res && res.via === 'sms') {
+        // No mobile / SMS impossible: cannot deliver; log and close.
+        await failLog(env, 'ai_retry_expired', { psid: r.psid, error: 'outside 24h and SMS undeliverable' });
+        await env.DB.prepare("UPDATE ai_retry SET status='expired' WHERE id=?").bind(r.id).run(); n++;
+      } else await rescheduleSendFail(r, 'expired-notice');
+      continue;
+    }
+    // Final fallback due (3 AI attempts used): deliver FALLBACK_MSG, and
+    // keep retrying delivery (not AI) until it actually sends.
+    if (Number(r.attempts) >= 3) {
+      const sent = await send(env, r.psid, FALLBACK_MSG);
+      if (sent && sent.ok) {
+        await appendSession(env, r.psid, 'assistant', FALLBACK_MSG);
+        await env.DB.prepare("UPDATE ai_retry SET status='fallback' WHERE id=?").bind(r.id).run(); n++;
+      } else await rescheduleSendFail(r, 'fallback');
       continue;
     }
     let history: any[] = [], summary = '', session = null;
@@ -742,19 +901,25 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
     const reply = await aiReply(env, r.psid, r.text, { history: retryHistory, session, summary });
     if (reply) {
       const clean = stripMarkdown(reply);
-      await send(env, r.psid, clean);
-      await appendSession(env, r.psid, 'assistant', clean);
-      await env.DB.prepare("UPDATE ai_retry SET status='done' WHERE id=?").bind(r.id).run();
-      n++;
+      const sent = await send(env, r.psid, clean);
+      if (sent && sent.ok) {
+        await appendSession(env, r.psid, 'assistant', clean);
+        await env.DB.prepare("UPDATE ai_retry SET status='done' WHERE id=?").bind(r.id).run(); n++;
+      } else await rescheduleSendFail(r, 'retry-reply');
     } else if (Number(r.attempts) + 1 >= 3) {
-      await send(env, r.psid, FALLBACK_MSG);
-      await appendSession(env, r.psid, 'assistant', FALLBACK_MSG);
-      await env.DB.prepare("UPDATE ai_retry SET status='fallback',attempts=? WHERE id=?").bind(Number(r.attempts) + 1, r.id).run();
-      n++;
+      const sent = await send(env, r.psid, FALLBACK_MSG);
+      if (sent && sent.ok) {
+        await appendSession(env, r.psid, 'assistant', FALLBACK_MSG);
+        await env.DB.prepare("UPDATE ai_retry SET status='fallback',attempts=? WHERE id=?").bind(Number(r.attempts) + 1, r.id).run(); n++;
+      } else {
+        await env.DB.prepare('UPDATE ai_retry SET attempts=? WHERE id=?').bind(Number(r.attempts) + 1, r.id).run();
+        await rescheduleSendFail(r, 'fallback');
+      }
     } else {
       const waitingMsg = WAITING_MSGS[Math.min(Number(r.attempts) + 1, WAITING_MSGS.length - 1)];
-      await send(env, r.psid, waitingMsg);
-      await appendSession(env, r.psid, 'assistant', waitingMsg);
+      const sent = await send(env, r.psid, waitingMsg);
+      if (sent && sent.ok) await appendSession(env, r.psid, 'assistant', waitingMsg);
+      else await failLog(env, 'ai_retry_send', { psid: r.psid, error: 'waiting send failed' });
       await env.DB.prepare('UPDATE ai_retry SET attempts=?,next_at=? WHERE id=?')
         .bind(Number(r.attempts) + 1, nowMs + 20 * 60 * 1000, r.id).run();
     }
@@ -829,11 +994,38 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   if (!env.DB) return { status: 'no_db' };
   await ensureFeatures(env);
   const p = parsed || await aiParseLead(env, lead.full_info, lead.role, lead.mobile);
+  // Fill parser-missed fields from chat-stated text only (never invent).
+  const det = extractKnownFields(lead.full_info);
+  for (const k of ['experience', 'service_area', 'note']) if (!p[k] && det[k]) p[k] = det[k];
   lead.mobile='0'+normMobile(lead.mobile).slice(3); // 8801XXXXXXXXX -> 01XXXXXXXXX (chaos-pg caught slice(2) bad_mobile bug) if(p) p.mobile=lead.mobile;
   const validMobile = /^01[3-9]\d{8}$/.test(String(lead.mobile||''));
   const clear = (p.role === 'provider' || p.role === 'customer') && validMobile && p.name && p.district && (p.upazila || p.area);
   const status = clear ? 'imported' : 'needs_review';
   const reason = clear ? null : [!validMobile && 'bad_mobile', !p.name && 'no_name', !p.district && 'no_district', !(p.upazila||p.area) && 'no_upazila_area', !(p.role==='provider'||p.role==='customer') && 'unknown_role'].filter(Boolean).join(',');
+  // Later messages must update an existing registration (experience /
+  // service_area / note / service_type), duplicate-checked by mobile,
+  // filling/updating only with non-null chat-stated values.
+  try {
+    const tbl = p.role === 'provider' ? 'providers' : (p.role === 'customer' ? 'customers' : null);
+    if (tbl && validMobile) {
+      const exRow = await env.DB.prepare(`SELECT id FROM ${tbl} WHERE mobile=?`).bind('0' + normMobile(lead.mobile).slice(3)).first();
+      if (exRow) {
+        if (tbl === 'providers') {
+          await env.DB.prepare(`UPDATE providers SET psid=COALESCE(?,psid),
+            service_area=COALESCE(?,service_area), experience=COALESCE(?,experience),
+            note=COALESCE(?,note), service_type=COALESCE(?,service_type),
+            upazila=COALESCE(?,upazila), area=COALESCE(?,area),
+            mobile_confirmed=GREATEST(mobile_confirmed,?), updated_at=? WHERE id=?`)
+            .bind(lead.psid || null, p.service_area || null, p.experience || null, p.note || null,
+              (p.service_type === 'individual' ? 'own_work' : p.service_type) || null,
+              p.upazila || null, p.area || null, lead.verified ? 1 : 0, lead.at, exRow.id).run();
+        } else {
+          await env.DB.prepare('UPDATE customers SET psid=COALESCE(?,psid), note=COALESCE(?,note), upazila=COALESCE(?,upazila), area=COALESCE(?,area), updated_at=? WHERE id=?')
+            .bind(lead.psid || null, p.note || null, p.upazila || null, p.area || null, lead.at, exRow.id).run();
+        }
+      }
+    }
+  } catch (e: any) { console.log('lead field-fill fail', e.message); }
   const prevStage = await env.DB.prepare('SELECT status FROM lead_staging WHERE kv_key=?').bind(lead.key).first();
   // allow re-parse to update missing fields
   if (prevStage && !clear) return { status: 'duplicate' };
@@ -846,7 +1038,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   const extra = p.role === 'provider' ? ',service_area,experience,mobile_confirmed,status,note,service_type' : ',note';
   const vals = [lead.psid, p.name, p.mobile, p.address, p.district, p.upazila, p.area, lead.at, lead.at];
   if (p.role === 'provider') vals.push(p.service_area, p.experience||null, lead.verified?1:0, 'active', p.note||null, (p.service_type==='individual'?'own_work':p.service_type)||null); else vals.push(p.note||null); // format-valid = counted (Ira)
-  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET name=excluded.name,address=COALESCE(excluded.address,${table}.address),district=excluded.district,upazila=COALESCE(excluded.upazila,${table}.upazila),area=COALESCE(excluded.area,${table}.area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,'+table+'.service_area),experience=COALESCE(excluded.experience,'+table+'.experience),note=COALESCE(excluded.note,'+table+'.note),service_type=COALESCE(excluded.service_type,'+table+'.service_type)':',note=COALESCE(excluded.note,'+table+'.note)'}`).bind(...vals).run();
+  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET psid=COALESCE(excluded.psid,${table}.psid),name=excluded.name,address=COALESCE(excluded.address,${table}.address),district=excluded.district,upazila=COALESCE(excluded.upazila,${table}.upazila),area=COALESCE(excluded.area,${table}.area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,'+table+'.service_area),experience=COALESCE(excluded.experience,'+table+'.experience),note=COALESCE(excluded.note,'+table+'.note),service_type=COALESCE(excluded.service_type,'+table+'.service_type),mobile_confirmed=GREATEST('+table+'.mobile_confirmed,excluded.mobile_confirmed),status=CASE WHEN excluded.mobile_confirmed=1 THEN \'active\' ELSE '+table+'.status END':',note=COALESCE(excluded.note,'+table+'.note)'}`).bind(...vals).run();
   let rowId = r.meta && r.meta.last_row_id;
   if (!rowId || (r.meta && r.meta.changes === 0)) {
     const ex = await env.DB.prepare(`SELECT id FROM ${table} WHERE mobile=?`).bind(p.mobile).first();
@@ -854,7 +1046,19 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   const hay = ((p.service || '') + '\n' + lead.full_info).toLowerCase();
   const cats = await env.DB.prepare('SELECT id,name_bn,name_en FROM categories WHERE active=1').all();
-  const catList = await aiCategory(env, cats.results || [], hay); const cat = catList[0]||null;
+  // Deterministic category match first (exact service name in chat);
+  // AI category call only when ambiguous/none — saves a full AI traversal.
+  let catList: any[] = [];
+  if (Array.isArray(p.category_ids) && p.category_ids.length)
+    catList = (cats.results || []).filter((c: any) => p.category_ids.includes(c.id));
+  if (!catList.length) {
+    const svc = String(p.service || '').toLowerCase();
+    catList = (cats.results || []).filter((c: any) =>
+      (c.name_bn && svc.includes(String(c.name_bn).toLowerCase())) ||
+      (c.name_en && svc.includes(String(c.name_en).toLowerCase())));
+  }
+  if (!catList.length) catList = await aiCategory(env, cats.results || [], hay);
+  const cat = catList[0]||null;
   let notified = 0; let requestId = null;
   let providerPlaces: string[] = parsePlaces(p.places);
   if (!providerPlaces.length && p.role === 'provider') providerPlaces = guessPlaces(lead.full_info);
@@ -893,7 +1097,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI };
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -994,7 +1198,16 @@ async function handleOtpReply(env: Env, psid: string, textRaw: string){
   await env.STATE.put('verified:'+psid+':'+normMobile(p.mobile),String(Date.now()),{expirationTtl:60*60*24*365});
   if(p.lead)p.lead.verified=true;
   let res=null; try{res=await insertLeadD1(env,p.lead,p.parsed);}catch (e: any){console.log('otp insert fail',e.message);}
-  await send(env,psid,'ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। আপনার তথ্য সংরক্ষণ করা হয়েছে।');
+  const confirmMsg='ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। আপনার তথ্য সংরক্ষণ করা হয়েছে।';
+  // Session must learn verification happened (code itself never stored),
+  // otherwise the next AI turn asks for the OTP code again.
+  await appendSession(env, psid, 'assistant', confirmMsg,
+    'মোবাইল নম্বর OTP দিয়ে যাচাই সম্পন্ন হয়েছে এবং রেজিস্ট্রেশন ডেটাবেজে সংরক্ষিত আছে। এই রেজিস্ট্রেশনের জন্য আর কখনো OTP কোড চাওয়া যাবে না।');
+  const sentConfirm = await send(env,psid,confirmMsg);
+  if (!sentConfirm || !sentConfirm.ok) {
+    await failLog(env,'otp_confirm_send',{psid,status:sentConfirm?.status||0,error:'confirm send failed'});
+    try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান'); } catch {}
+  }
   if (res && p.lead.role === 'provider' && res.status === 'imported' && !res.places_known)
     await askProviderPlaces(env, psid, res.id, res.category_ids || [res.category_id]);
   if(res&&p.lead.role==='customer'&&res.status==='imported'&&!res.duplicate_request){await send(env,psid,res.notified>0?'আপনার এলাকার সেবাদাতাকে জানানো হয়েছে। তিনি কাজটি করতে রাজি হলে আমরা আপনাকে জানাবো।':'এখনো কোনো সেবাদাতা নিশ্চিত করেননি; উপযুক্ত সেবাদাতা পাওয়া গেলে আমরা আপনাকে জানাবো।');}
@@ -1082,7 +1295,9 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
     let waitingSent = false;
     let reply = await Promise.race([aiPromise, new Promise<null>(res => setTimeout(() => res(null), WAITING_AFTER_MS))]);
     if (!reply) {
-      await send(env, psid, WAITING_MSG); waitingSent = true; replySent = true;
+      const wSent = await send(env, psid, WAITING_MSG);
+      waitingSent = !!(wSent && wSent.ok); replySent = waitingSent;
+      if (!waitingSent) await failLog(env, 'waiting_send', { psid, status: wSent?.status || 0, error: 'waiting send failed' });
       history.push({ role: 'assistant', content: WAITING_MSG });
       reply = await aiPromise;
     }
@@ -1100,8 +1315,16 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
       await env.STATE.put('session:' + psid, JSON.stringify(session), { expirationTtl: 60 * 60 * 24 * 365 });
     }
     // Send the reply first; lead saving must not delay the answer.
-    if (!(waitingSent && reply === WAITING_MSG)) { await send(env, psid, reply); }
-    replySent = true;
+    // If the send itself fails, schedule a retry so the user still gets
+    // a response (waiting/fallback guarantee), never mark it delivered.
+    if (!(waitingSent && reply === WAITING_MSG)) {
+      const sent = await send(env, psid, reply);
+      replySent = !!(sent && sent.ok);
+      if (!replySent) {
+        await failLog(env, 'reply_send', { psid, status: sent?.status || 0, error: 'reply send failed' });
+        try { await scheduleAiRetry(env, psid, text); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+      }
+    } else replySent = true;
     // Completed lead: single full-info message OR info spread across messages.
     const userConvo = history.filter(h => h.role === 'user').map(h => h.content || '').join('\n');
     const m = bnDigits(userConvo).replace(/[\s-]/g, '').match(/(\+?880|0)1[3-9]\d{8}/);
@@ -1110,7 +1333,31 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
     const provIdx = Math.max(...['সেবা দেবো','সেবা দেব','সেবা দিব','সেবা দিতে চাই','কাজ চাই','কাজ খুঁজছি','সার্ভিস দেবো','সার্ভিস দেব','seba dibo','seba debo','service dibo','kaj chai','kaj khujchi','dite chai'].map(s => lower.lastIndexOf(s)));
     const custIdx = Math.max(...['সেবা নেবো','সেবা নেব','সেবা নিব','সেবা নিতে চাই','সেবা দরকার','সেবা লাগবে','সার্ভিস দরকার','সার্ভিস লাগবে','লাগবে','দরকার','seba nibo','seba nebo','lagbe','lagbay','dorkar','korte hobe','kortay hobay','service needed','need a','i need'].map(s => lower.lastIndexOf(s)));
     const role = custIdx > provIdx ? 'customer' : (provIdx >= 0 ? 'provider' : 'unknown');
-    let parsedNow = await aiParseLead(env, userConvo, role, m[0]);
+    // Verified + already registered: do not burn another AI parse/category
+    // traversal per message. Reuse DB fields + deterministic extraction;
+    // full AI parse only for a new opposite-role request.
+    const verifiedRow = await verifiedRegistration(env, psid);
+    const oppositeIntent = verifiedRow && ((verifiedRow.role === 'provider' && /সেবা নেবো|সেবা নিব|সেবা লাগবে|সেবা দরকার/.test(text)) ||
+      (verifiedRow.role === 'customer' && /সেবা দেবো|সেবা দিব|কাজ চাই|চাকরি চাই/.test(text)));
+    let parsedNow: Row;
+    if (verifiedRow && !oppositeIntent && normMobile(verifiedRow.mobile) === normMobile(m[0])) {
+      const det = extractKnownFields(userConvo);
+      let catIds: number[] = [];
+      if (verifiedRow.role === 'provider') {
+        try { const cs = await env.DB.prepare('SELECT category_id FROM provider_categories WHERE provider_id=?').bind(verifiedRow.id).all();
+          catIds = (cs.results || []).map((c: any) => Number(c.category_id)); } catch {}
+      }
+      parsedNow = { role: verifiedRow.role, name: verifiedRow.name, mobile: m[0],
+        district: verifiedRow.district, upazila: verifiedRow.upazila, area: verifiedRow.area,
+        address: verifiedRow.address || null, service: verifiedRow.service || null,
+        service_area: det.service_area || verifiedRow.service_area || null,
+        experience: det.experience || verifiedRow.experience || null,
+        service_type: verifiedRow.service_type || (/চাকরি/.test(userConvo) ? 'job' : null),
+        note: det.note || verifiedRow.note || null, places: [], place: null,
+        category_ids: catIds, urgent: false };
+    } else {
+      parsedNow = await aiParseLead(env, userConvo, role, m[0]);
+    }
     if(!parsedNow||!parsedNow.name){ const g=(re: RegExp)=>{const x=userConvo.match(re);return x?x[1].trim():null;};
       parsedNow={role:role==='unknown'?'provider':role,name:g(/নাম[ঃ:]\s*([^\n]+)/),mobile:m[0],district:g(/জেলা[ঃ:]\s*([^\n]+)/),upazila:g(/থানা[ঃ:]\s*([^\n]+)/),area:g(/(?:গ্রাম|এলাকা)[ঃ:]\s*([^\n]+)/),address:null,service:/ড্রাইভ|গাড়ি|গাড়ি/.test(userConvo)?'ড্রাইভার':g(/সেবা[ঃ:]\s*([^\n]+)/),service_area:g(/কাজ করতে চাই\s*\n?([^\n]+)/),experience:g(/অভিজ্ঞতা[ঃ:]\s*([^\n]+)/),note:g(/গাড়ি[ঃ:]\s*([^\n]+)/)||g(/গাড়ি[ঃ:]\s*([^\n]+)/),service_type:/চাকরি/.test(userConvo)?'job':'own_work',urgent:false};
     }
@@ -1409,7 +1656,11 @@ export default {
       const rq = await env.DB.prepare('SELECT r.id, r.category_id, r.district, r.status, r.created_at FROM requests r ORDER BY r.id DESC LIMIT 10').all();
       const pv = await env.DB.prepare("SELECT COUNT(*) AS n, SUM(CASE WHEN psid IS NOT NULL AND psid<>'' THEN 1 ELSE 0 END) AS with_psid FROM providers").first();
       const mt = await env.DB.prepare('SELECT COUNT(*) AS n FROM matches').first();
-      return Response.json({ ok: true, needs_review: nr.results || [], requests: rq.results || [], providers: pv, matches: mt ? mt.n : 0 });
+      await ensureFeatures(env);
+      let aiRetry: any[] = [], failLogs: any[] = [];
+      try { aiRetry = (await env.DB.prepare('SELECT status,attempts,send_attempts,next_at,created_at FROM ai_retry ORDER BY id DESC LIMIT 20').all()).results || []; } catch {}
+      try { failLogs = (await env.DB.prepare('SELECT at,stage,provider,model,status,latency_ms,error FROM fail_logs ORDER BY id DESC LIMIT 30').all()).results || []; } catch {}
+      return Response.json({ ok: true, needs_review: nr.results || [], requests: rq.results || [], providers: pv, matches: mt ? mt.n : 0, ai_retry: aiRetry, fail_logs: failLogs });
     }
     if (url.pathname === '/admin/reprocess-latest' && req.method === 'POST') {
       const auth = req.headers.get('authorization') || ''; const authed = !!env.SYNC_TOKEN && timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN);
