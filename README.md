@@ -1,13 +1,16 @@
 # কাছের সেবা Messenger — FadeHost app
 
-Node.js app on FadeHost with the **managed PostgreSQL** database created from
-the FadeHost Databases page (Ira 2026-12-20: no SQLite). Start: `npm start`
-(listens on `PORT` || 8080, 0.0.0.0). Dependency: `pg` only.
+TypeScript app on FadeHost (src/*.ts compiled to dist/*.js) with the **managed PostgreSQL** database created from
+the FadeHost Databases page (Ira 2026-12-20: no SQLite). Start: `npm start` (`prestart` runs `tsc` build, then `node dist/server.js`;
+listens on `PORT` || 8080, 0.0.0.0). Build: `npm run build`,
+typecheck: `npm run typecheck` (strict). Dependencies: `pg`, `typescript`,
+`@types/node`, `@types/pg` (typescript in dependencies so FadeHost
+production install can build).
 
 ## Files
-- `server.mjs` — HTTP server + D1/KV-compatible shims over a `pg` Pool +
+- `src/server.ts` (compiled `dist/server.js`) — HTTP server + D1/KV-compatible shims over a `pg` Pool +
   5-minute scheduled interval. Exports `createApp({pool})` for chaos tests.
-- `worker.mjs` — Messenger logic (AI chat, OTP, cancellation, queue + drain,
+- `src/worker.ts` (compiled `dist/worker.js`) — Messenger logic (AI chat, OTP, cancellation, queue + drain,
   matching, escalation, call follow-up, fail logs, deterministic fallback)
 - `seed-categories.sql`, `seed-districts.sql` — idempotent seeds
   (42 categories after caregiver merge/delete, 64 districts), translated to
@@ -52,6 +55,13 @@ POST events), `/admin/counts`, `/admin/diag`, `/admin/import-sql`,
 HMAC-SHA256 keyed with APP_SECRET (else SYNC_TOKEN), constant-time compare,
 2-minute expiry, 5 attempts, resend after 1 minute, max 3 resends,
 single-use delete. Code/hash never logged.
+
+## TypeScript
+Converted from server.mjs/worker.mjs 2026-12-20 at Ira's direction
+("You should use typescript instead of javascript"). Strict tsconfig,
+shared Env/Db/StateStore types in src/worker.ts. Old app .mjs files removed;
+convert-*.mjs remain one-off data utilities. Chaos re-run on compiled
+dist output: 58/58 PASS. Not deployed by this conversion.
 
 ## Chaos tests (before every deploy — Ira standing rule)
 `../chaos-test/chaos-pg.mjs` (pg-mem + mocked upstreams, dev-only deps in
