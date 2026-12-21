@@ -73,28 +73,154 @@ function timingSafeEqual(a: string, b: string) {
 // a restriction/rate-limit error instead of hammering the budget.
 const lastSenderActionAt = new Map<string, number>(); // psid:action -> ms
 const lastMessageSentAt = new Map<string, number>();  // psid -> ms of last successful send
+const lastRealMessageSentAt = new Map<string, number>(); // excludes waiting msgs
 let senderActionCooldownUntil = 0;
+// --- Messenger restriction handling (Ira test 2026-12-21 14:39 UTC) ---
+// Facebook 400 code 10 subcode 1893063 = Page temporarily restricted from
+// sending. Retrying waiting/reply 3x in ~15s can worsen it. On restriction:
+// STOP all immediate Messenger retries, set escalating cooldown (30 min,
+// then 60 min within 24h), queue reply/fallback in ai_retry for after the
+// cooldown, pause typing/mark_seen, SMS-fallback important replies when a
+// mobile is known, and email Ira once (deduped). Window errors
+// (2018278/2534022) cool down only that psid. State persists in kv so a
+// restart does not resume hammering.
+let fbGlobalCooldownUntil = 0;
+const fbPsidCooldownUntil = new Map<string, number>();
+let fbRestrictionLoaded = false;
+let fbRestrictionEmailAt = 0;
+const FB_RESTRICT_BASE_MS = 30 * 60 * 1000;
+function isRestrictionError(code: number, subcode: number) {
+  return (code === 10 && subcode === 1893063) || subcode === 2018278 || subcode === 2534022;
+}
+function isWindowError(subcode: number) { return subcode === 2018278 || subcode === 2534022; }
+async function loadFbRestriction(env: Env) {
+  if (fbRestrictionLoaded) return;
+  fbRestrictionLoaded = true;
+  if (!env.STATE) return;
+  try {
+    const g = JSON.parse(await env.STATE.get('fb:restrict:global') || 'null');
+    if (g && Number(g.until) > Date.now()) fbGlobalCooldownUntil = Number(g.until);
+  } catch {}
+}
+function fbCooldownUntil(psid?: string) {
+  return Math.max(fbGlobalCooldownUntil, psid ? (fbPsidCooldownUntil.get(psid) || 0) : 0);
+}
+function isSendRestricted(psid?: string) { return Date.now() < fbCooldownUntil(psid); }
+async function noteFbRestriction(env: Env, psid: string, code: number, subcode: number, stage: string) {
+  const now = Date.now();
+  let strikes = 1;
+  if (env.STATE) {
+    try {
+      const prev = JSON.parse(await env.STATE.get('fb:restrict:strikes') || 'null');
+      if (prev && now - Number(prev.at || 0) < 24 * 60 * 60 * 1000) strikes = Number(prev.count || 0) + 1;
+      await env.STATE.put('fb:restrict:strikes', JSON.stringify({ count: strikes, at: now }),
+        { expirationTtl: 48 * 60 * 60 });
+    } catch {}
+  }
+  const cooldownMs = Math.min(60 * 60 * 1000, FB_RESTRICT_BASE_MS * strikes);
+  const until = now + cooldownMs;
+  if (isWindowError(subcode) && psid) {
+    fbPsidCooldownUntil.set(psid, Math.max(fbPsidCooldownUntil.get(psid) || 0, until));
+    if (env.STATE) { try { await env.STATE.put('fb:restrict:' + psid, String(until), { expirationTtl: 2 * 60 * 60 }); } catch {} }
+  } else {
+    fbGlobalCooldownUntil = Math.max(fbGlobalCooldownUntil, until);
+    senderActionCooldownUntil = Math.max(senderActionCooldownUntil, fbGlobalCooldownUntil);
+    if (env.STATE) { try { await env.STATE.put('fb:restrict:global',
+      JSON.stringify({ until: fbGlobalCooldownUntil, code, subcode, at: now }), { expirationTtl: 48 * 60 * 60 }); } catch {} }
+  }
+  await failLog(env, 'fb_restricted', { psid, status: 400,
+    error: 'code ' + code + ' subcode ' + subcode + ' stage ' + stage + ' cooldown_min ' + Math.round(cooldownMs / 60000) });
+  await emailRestrictionAlert(env, { code, subcode, stage, cooldownMin: Math.round(cooldownMs / 60000), strikes });
+  return fbCooldownUntil(psid);
+}
+// Problem-alert email (Ira rule: auto-fix first, then email). Deterministic
+// code via existing EMAIL_API_URL, deduped 6h, no psid/mobile/secret inside.
+async function emailRestrictionAlert(env: Env, d: Row) {
+  if (!env.EMAIL_API_URL) return false;
+  const now = Date.now();
+  if (now - fbRestrictionEmailAt < 6 * 60 * 60 * 1000) return false;
+  if (env.STATE) {
+    try {
+      const seen = Number(await env.STATE.get('fb:restrict:emailed') || 0);
+      if (seen && now - seen < 6 * 60 * 60 * 1000) { fbRestrictionEmailAt = seen; return false; }
+      await env.STATE.put('fb:restrict:emailed', String(now), { expirationTtl: 24 * 60 * 60 });
+    } catch {}
+  }
+  fbRestrictionEmailAt = now;
+  const body = [
+    'কাছের সেবা problem alert: Facebook Messenger sending restricted',
+    'Time: ' + new Date(now).toISOString(),
+    'Error: code ' + d.code + ' subcode ' + d.subcode + ' at stage ' + d.stage,
+    'Impact: Messenger replies/waiting messages cannot be sent until the restriction lifts.',
+    'Auto-fix already applied: all immediate Messenger retries stopped, typing/mark_seen paused,',
+    'send cooldown ' + d.cooldownMin + ' minutes (strike ' + d.strikes + '), replies queued in ai_retry',
+    'for after the cooldown, SMS fallback for important registration/OTP/order replies when a mobile is known.',
+    'What Ira needs to do: nothing now. If it repeats after the cooldown, check Page quality /',
+    'Business Suite for a messaging restriction notice.',
+    'Sent automatically by the app code. No AI used to send this email.',
+  ].join('\n');
+  try {
+    const res = await fetch(env.EMAIL_API_URL, { method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ to: '000romjanali@gmail.com',
+        subject: '[কাছের সেবা] Problem: Messenger sending restricted (1893063)',
+        body, secret: env.EMAIL_API_KEY || '' }) });
+    console.log('restriction alert email', res.status);
+    return res.ok;
+  } catch (e: any) { console.log('restriction alert email fail', e.message); return false; }
+}
+// Important = registration/OTP/order/task context, not casual chat.
+async function isImportantReply(env: Env, psid: string, text: string): Promise<boolean> {
+  if (/রেজিস্ট্রেশন|যাচাই|otp|ওটিপি|সেবা দেবো|সেবা নেবো|সেবা দিব|সেবা নিব|কাজ চাই|চাকরি|অর্ডার|অনুরোধ|ড্রাইভার|ইলেকট্রিক|মিস্ত্রি|registration|order/i.test(String(text || ''))) return true;
+  try { if (env.STATE && await env.STATE.get('otp:' + psid)) return true; } catch {}
+  try { if (await verifiedRegistration(env, psid)) return true; } catch {}
+  return false;
+}
+// SMS fallback while Messenger is restricted: known mobile + important
+// reply only, existing caps in sendSms, fb.me/kacherseba, never ask reply
+// to the sender number, logged into session, once per restriction episode.
+async function maybeSmsFallback(env: Env, psid: string, text: string, forceImportant = false): Promise<boolean> {
+  if (!forceImportant && !(await isImportantReply(env, psid, text))) return false;
+  const mobile = await mobileForPsid(env, psid);
+  if (!mobile) { await appendSession(env, psid, 'assistant', '[SMS পাঠানো যায়নি: মোবাইল পাওয়া যায়নি] Messenger restricted'); return false; }
+  const epKey = 'sms-restrict:' + psid + ':' + fbCooldownUntil(psid);
+  if (env.STATE && await env.STATE.get(epKey)) return false;
+  const smsText = 'কাছের সেবা: আপনার মেসেজ পেয়েছি। Messenger-এ উত্তর দিতে সাময়িক সমস্যা হচ্ছে, আপনার তথ্য সংরক্ষণ করা হয়েছে। কিছুক্ষণ পর আবার Messenger-এ মেসেজ করুন: fb.me/kacherseba';
+  const ok = await sendSms(env, mobile, smsText);
+  if (ok && env.STATE) await env.STATE.put(epKey, '1', { expirationTtl: 24 * 60 * 60 });
+  await appendSession(env, psid, 'assistant', (ok ? '[SMS পাঠানো হয়েছে] ' : '[SMS পাঠানো যায়নি] ') + smsText);
+  return ok;
+}
 function logFbCall(kind: string, res: Response, started: number) {
   const usage = res.headers.get('x-app-usage') || res.headers.get('x-business-use-case-usage') || '';
   console.log('FBAPI', new Date().toISOString(), kind, res.status, (Date.now() - started) + 'ms', usage ? 'usage=' + usage : '');
 }
-async function noteFbError(kind: string, res: Response) {
+async function noteFbError(kind: string, res: Response, env?: Env, psid?: string) {
   const body = await res.text().catch(() => '');
   console.log(kind + ' error', res.status, body.slice(0, 500));
   let code = 0; let subcode = 0;
   try { const e = JSON.parse(body)?.error || {}; code = e.code || 0; subcode = e.error_subcode || 0; } catch {}
+  if (env && isRestrictionError(code, subcode)) {
+    const until = await noteFbRestriction(env, psid || '', code, subcode, kind);
+    return { code, subcode, restricted: true, cooldownUntil: until };
+  }
   // 10 = permission/restriction, 32/613/80001 = rate limit: stop spending
   // budget on sender actions for a while; real message sends still try once.
   if ([10, 32, 190, 613, 80001].includes(code)) senderActionCooldownUntil = Date.now() + 15 * 60 * 1000;
-  return { code, subcode };
+  return { code, subcode, restricted: false, cooldownUntil: 0 };
 }
 async function send(env: Env, psid: string, text: string) {
+  await loadFbRestriction(env);
+  if (isSendRestricted(psid)) {
+    // Restricted: do NOT call Facebook at all (retrying worsens it).
+    return { ok: false, status: 400, code: 10, subcode: 1893063, restricted: true, cooldownUntil: fbCooldownUntil(psid) };
+  }
   // Messenger text limit is 2000 chars; chunk long AI replies.
   const chunks = [];
   let rest = String(text || '');
   while (rest.length > 1900) { let cut = rest.lastIndexOf('\n', 1900); if (cut < 500) cut = 1900; chunks.push(rest.slice(0, cut)); rest = rest.slice(cut).trimStart(); }
   if (rest) chunks.push(rest);
-  let last: { ok: boolean; status: number; code?: number; subcode?: number; clone?: () => Response } = { ok: false, status: 0 };
+  let last: { ok: boolean; status: number; code?: number; subcode?: number; restricted?: boolean; cooldownUntil?: number; clone?: () => Response } = { ok: false, status: 0 };
   for (const chunk of chunks) {
     const started = Date.now();
     try {
@@ -104,9 +230,10 @@ async function send(env: Env, psid: string, text: string) {
         body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message: { text: chunk } }),
       });
       logFbCall('message', res, started);
-      let err: { code: number; subcode: number } = { code: 0, subcode: 0 };
-      if (res.ok) lastMessageSentAt.set(psid, Date.now());
-      else { err = await noteFbError('Send', res); await failLog(env, 'fb_send', { psid, status: res.status, error: 'code ' + err.code + ' subcode ' + err.subcode }); }
+      let err: { code: number; subcode: number; restricted?: boolean; cooldownUntil?: number } = { code: 0, subcode: 0 };
+      if (res.ok) { lastMessageSentAt.set(psid, Date.now()); fbPsidCooldownUntil.delete(psid);
+        if (!WAITING_MSGS.includes(chunk)) lastRealMessageSentAt.set(psid, Date.now()); }
+      else { err = await noteFbError('Send', res, env, psid); await failLog(env, 'fb_send', { psid, status: res.status, error: 'code ' + err.code + ' subcode ' + err.subcode }); }
       last = Object.assign(res, err);
       if (!res.ok) break;
     } catch (e: any) { console.log('Send fail', e.name + ': ' + e.message); await failLog(env, 'fb_send', { psid, error: e.name + ': ' + e.message }); last = { ok: false, status: 0 }; break; }
@@ -115,10 +242,13 @@ async function send(env: Env, psid: string, text: string) {
 }
 async function senderAction(env: Env, psid: string, action: string) {
   const now = Date.now();
-  if (now < senderActionCooldownUntil) { console.log('FBAPI skip', action, 'cooldown'); return; }
+  await loadFbRestriction(env);
+  if (now < senderActionCooldownUntil || isSendRestricted(psid)) { console.log('FBAPI skip', action, 'cooldown'); return; }
   const key = psid + ':' + action;
-  // De-dupe bursts; typing_on refreshes every 5s so indicator stays visible.
-  const dedupeMs = action === 'typing_on' ? 4000 : 12000;
+  // Minimum API volume: typing_on refresh 10s (indicator lasts ~20s, still
+  // visible until reply), mark_seen once per turn (60s dedupe covers
+  // enqueue + handleTextAI both firing it).
+  const dedupeMs = action === 'typing_on' ? 9000 : action === 'mark_seen' ? 60000 : 12000;
   if (action !== 'typing_off' && now - (lastSenderActionAt.get(key) || 0) < dedupeMs) return;
   lastSenderActionAt.set(key, now);
   if (lastSenderActionAt.size > 5000) for (const [k, v] of lastSenderActionAt) if (now - v > 60000) lastSenderActionAt.delete(k);
@@ -130,7 +260,7 @@ async function senderAction(env: Env, psid: string, action: string) {
       body: JSON.stringify({ recipient: { id: psid }, sender_action: action }),
     });
     logFbCall(action, res, started);
-    if (!res.ok) await noteFbError('sender_action ' + action, res);
+    if (!res.ok) await noteFbError('sender_action ' + action, res, env, psid);
   } catch (e: any) { console.log('sender_action fail', action, e.message); }
 }
 async function getState(env: Env, psid: string) {
@@ -551,6 +681,10 @@ function stripToolMarkup(s: string): string {
 // import Page/manual replies into AI session, fill missing registration
 // fields from chat-stated info duplicate-checked. SYNC_TOKEN protected.
 async function fetchAllConversations(env: Env, cap = 5, onProgress?: (p: Row) => Promise<void>): Promise<Row> {
+  await loadFbRestriction(env);
+  if (Date.now() < fbGlobalCooldownUntil)
+    return { ok: false, conversations: 0, imported_messages: 0, providers_filled: 0, pages: 0,
+      errors: ['paused: Messenger restricted, cooldown until ' + new Date(fbGlobalCooldownUntil).toISOString()] };
   const pageId = (env as any).PAGE_ID || PAGE_ID;
   const limit = Math.min(50, Math.max(1, cap));
   let url: string | null = '/' + pageId + '/conversations?platform=messenger&fields=id,updated_time,participants&limit=25';
@@ -659,7 +793,9 @@ async function sendSmart(env: Env, psid: string, text: string) {
     const res: any = await send(env, psid, text);
     if (res && res.ok) { await appendSession(env, psid, 'assistant', text); return { via: 'messenger', ok: true }; }
     const windowErr = res && (res.subcode === 2018278 || res.subcode === 2534022);
-    if (!windowErr) return { via: 'messenger', ok: false };
+    // Restricted (1893063) or window error: proactive text is important,
+    // fall through to SMS instead of retrying Messenger.
+    if (!windowErr && !(res && res.restricted)) return { via: 'messenger', ok: false };
   }
   const mobile = await mobileForPsid(env, psid);
   if (!mobile) { await appendSession(env, psid, 'assistant', '[SMS পাঠানো যায়নি: মোবাইল পাওয়া যায়নি] ' + text); return { via: 'sms', ok: false }; }
@@ -1200,6 +1336,7 @@ const WAITING_MSGS = ['I have received your message. Please wait a moment ...', 
 const WAITING_MSG = WAITING_MSGS[0];
 const WAITING_AFTER_MS = 15000; // strict code timer: waiting message if AI reply not ready in 15s
 const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত্তর দিতে একটু সমস্যা হচ্ছে। অনুগ্রহ করে আবার লিখুন — আপনি সেবা দিবেন নাকি সেবা নিবেন, আর কোন সেবা দরকার বা দেন, তা জানালেই আমরা সাহায্য করবো।';
+const NON_TEXT_REPLY = 'টেক্সট ছাড়া অন্য কোনো তথ্য গ্রহণ করা হয় না। অনুগ্রহ করে লিখে মেসেজ পাঠান।';
 // Waiting guarantee (Ira 2026-12-21): the 15s timer starts at message
 // RECEIPT (enqueue), not inside handleTextAI before aiReply. It covers
 // queue-lock wait, deterministic handlers, summary, aiReply and
@@ -1207,42 +1344,78 @@ const FALLBACK_MSG = 'দুঃখিত, এই মুহূর্তে উত
 // of their message, WAITING_MSG is sent once for that turn; send failure
 // is fail-logged and retried. A real/deterministic reply sent in the
 // window suppresses it (lastMessageSentAt check).
-interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; }
+interface WaitingGuard { psid: string; receivedAt: number; waitingSent: boolean; attempts: number; timer: any; text?: string; stage: number; stopped: boolean; }
 const waitingGuards = new Map<string, WaitingGuard[]>();
 function waitingAfterMs(env: Env) {
   const v = Number((env as any).WAITING_AFTER_MS);
   return v > 0 ? v : WAITING_AFTER_MS;
 }
-function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now()): WaitingGuard {
+// Waiting sequence (Ira 2026-12-21 07:45 + 07:52 MST, confirmed): a
+// waiting message EVERY 15 SECONDS until AI replies — 15s waiting1, 30s
+// waiting2, 45s waiting3, then repeat waiting2/3 every 15s. Stops
+// immediately on real reply/fallback delivery; on restriction 1893063
+// the sequence stops with no extra attempts (cooldown + ai_retry + SMS).
+// Cap 20 waiting sends (~5 min); fallback/retry ends it before that in
+// practice. No timed fallback while AI still working (Ira rejected it).
+const WAITING_MAX_SENDS = 20;
+function startWaitingGuard(env: Env, psid: string, receivedAt = Date.now(), text?: string): WaitingGuard {
   const existing = (waitingGuards.get(psid) || []).find(g => g.receivedAt === receivedAt);
-  if (existing) return existing;
-  const guard: WaitingGuard = { psid, receivedAt, waitingSent: false, attempts: 0, timer: null };
+  if (existing) { if (text && !existing.text) existing.text = text; return existing; }
+  const guard: WaitingGuard = { psid, receivedAt, waitingSent: false, attempts: 0, timer: null, text, stage: 0, stopped: false };
   const list = waitingGuards.get(psid) || []; list.push(guard); waitingGuards.set(psid, list);
-  const fire = async () => {
-    if ((lastMessageSentAt.get(psid) || 0) >= receivedAt) { guard.waitingSent = guard.waitingSent || false; return; }
+  const base = waitingAfterMs(env);
+  const scheduleStage = (stage: number) => {
+    if (guard.stopped || stage >= WAITING_MAX_SENDS) return;
+    const at = receivedAt + base * (stage + 1); // every 15s from receipt
+    guard.timer = setTimeout(() => { fire(stage, 1).catch(() => {}); }, Math.max(0, at - Date.now()));
+    if (guard.timer && guard.timer.unref) guard.timer.unref();
+  };
+  const fire = async (stage: number, attempt: number): Promise<void> => {
+    if (guard.stopped) return;
+    if (stage < guard.stage) { scheduleStage(guard.stage); return; } // stage already sent (fast-failure path)
+    if ((lastRealMessageSentAt.get(psid) || 0) >= receivedAt) { guard.stopped = true; return; }
     guard.attempts++;
-    const sent = await send(env, psid, WAITING_MSG);
+    const msg = WAITING_MSGS[stage === 0 ? 0 : (stage % 2 === 1 ? 1 : 2)]; // 1,2,3,2,3,...
+    const sent = await send(env, psid, msg);
     if (sent && sent.ok) {
-      guard.waitingSent = true;
-      try { await appendSession(env, psid, 'assistant', WAITING_MSG); } catch {}
+      guard.waitingSent = true; guard.stage = stage + 1;
+      try { await appendSession(env, psid, 'assistant', msg); } catch {}
+      scheduleStage(stage + 1);
       return;
     }
     await failLog(env, 'waiting_send', { psid, status: sent?.status || 0, error: 'waiting send failed attempt ' + guard.attempts });
-    if (guard.attempts < 3) guard.timer = setTimeout(fire, guard.attempts * Math.min(5000, waitingAfterMs(env)));
+    if ((sent as any)?.restricted) {
+      // Restricted: stop sequence, NO extra attempts (worsens it). Queue
+      // for after the cooldown and SMS-fallback if important + mobile known.
+      guard.stopped = true;
+      if (guard.text) { try { await scheduleAiRetry(env, psid, guard.text, { nextAt: fbCooldownUntil(psid) }); } catch {} }
+      try { await maybeSmsFallback(env, psid, guard.text || ''); } catch {}
+      return;
+    }
+    if (attempt < 3) {
+      guard.timer = setTimeout(() => { fire(stage, attempt + 1).catch(() => {}); },
+        attempt * Math.min(5000, base));
+      if (guard.timer && guard.timer.unref) guard.timer.unref();
+    } else scheduleStage(stage + 1);
   };
-  guard.timer = setTimeout(fire, Math.max(0, waitingAfterMs(env) - (Date.now() - receivedAt)));
-  if (guard.timer && guard.timer.unref) guard.timer.unref();
+  scheduleStage(0);
   return guard;
 }
-function waitingGuardFor(env: Env, psid: string, receivedAt: number): WaitingGuard {
-  return startWaitingGuard(env, psid, receivedAt);
+function waitingGuardFor(env: Env, psid: string, receivedAt: number, text?: string): WaitingGuard {
+  return startWaitingGuard(env, psid, receivedAt, text);
 }
-async function scheduleAiRetry(env: Env, psid: string, text: string) {
+async function scheduleAiRetry(env: Env, psid: string, text: string, opts?: { nextAt?: number }) {
   await ensureFeatures(env);
-  const dup = await env.DB.prepare("SELECT id FROM ai_retry WHERE psid=? AND text=? AND status='pending' LIMIT 1").bind(psid, text).first();
-  if (dup) return dup.id;
+  // During a Messenger restriction the retry must wait out the cooldown.
+  const nextAt = Math.max(opts?.nextAt || 0, fbCooldownUntil(psid), Date.now() + 20 * 60 * 1000);
+  const dup = await env.DB.prepare("SELECT id,next_at FROM ai_retry WHERE psid=? AND text=? AND status='pending' LIMIT 1").bind(psid, text).first();
+  if (dup) {
+    if (Number(dup.next_at) < nextAt)
+      await env.DB.prepare('UPDATE ai_retry SET next_at=? WHERE id=?').bind(nextAt, dup.id).run();
+    return dup.id;
+  }
   const r = await env.DB.prepare("INSERT INTO ai_retry(psid,text,attempts,next_at,status,created_at) VALUES (?,?,0,?,'pending',?)")
-    .bind(psid, text, Date.now() + 20 * 60 * 1000, new Date().toISOString()).run();
+    .bind(psid, text, nextAt, new Date().toISOString()).run();
   return r.meta && r.meta.last_row_id;
 }
 async function processAiRetries(env: Env, nowMs = Date.now()) {
@@ -1258,10 +1431,17 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
     const sendAttempts = Number(r.send_attempts || 0) + 1;
     const backoff = Math.min(20, 5 * Math.pow(2, sendAttempts - 1)) * 60 * 1000;
     await failLog(env, 'ai_retry_send', { psid: r.psid, error: what + ' send failed, attempt ' + sendAttempts });
+    // Restricted: next attempt only after the cooldown, never 5-min hammering.
+    const nextAt = Math.max(nowMs + backoff, fbCooldownUntil(r.psid));
     await env.DB.prepare('UPDATE ai_retry SET send_attempts=?,next_at=? WHERE id=?')
-      .bind(sendAttempts, nowMs + backoff, r.id).run();
+      .bind(sendAttempts, nextAt, r.id).run();
   };
   for (const r of rows) {
+    if (isSendRestricted(r.psid)) {
+      await env.DB.prepare('UPDATE ai_retry SET next_at=? WHERE id=?')
+        .bind(fbCooldownUntil(r.psid), r.id).run();
+      continue;
+    }
     const last = await lastInboundAt(env, r.psid);
     if (last && nowMs - last > 24 * 60 * 60 * 1000) {
       const res = await sendSmart(env, r.psid, 'আপনার আগের মেসেজের উত্তর দিতে দেরি হয়েছে। অনুগ্রহ করে আবার মেসেজ করুন, আমরা সাহায্য করবো।');
@@ -1490,7 +1670,11 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools };
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+  emailRestrictionAlert, maybeSmsFallback, isImportantReply,
+  __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
+    senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
+  handleNonTextInbound, NON_TEXT_REPLY, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -1599,6 +1783,7 @@ async function handleOtpReply(env: Env, psid: string, textRaw: string){
   if (!sentConfirm || !sentConfirm.ok) {
     await failLog(env,'otp_confirm_send',{psid,status:sentConfirm?.status||0,error:'confirm send failed'});
     try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান'); } catch {}
+    if ((sentConfirm as any)?.restricted) { try { await maybeSmsFallback(env, psid, 'রেজিস্ট্রেশন যাচাই সম্পন্ন', true); } catch {} }
   }
   if (res && p.lead.role === 'provider' && res.status === 'imported' && !res.places_known)
     await askProviderPlaces(env, psid, res.id, res.category_ids || [res.category_id]);
@@ -1637,11 +1822,11 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   const text = String(textRaw || '').trim();
   if (!text) return;
   // Waiting timer from receipt (enqueue already started it; reuse).
-  const guard = waitingGuardFor(env, psid, receivedAt);
+  const guard = waitingGuardFor(env, psid, receivedAt, text);
   await senderAction(env, psid, 'mark_seen');
   await senderAction(env, psid, 'typing_on');
   // Ira: typing indicator must not stop before AI reply — refresh it until reply sent.
-  const typingTimer = setInterval(() => { senderAction(env, psid, 'typing_on').catch(() => {}); }, 5000);
+  const typingTimer = setInterval(() => { senderAction(env, psid, 'typing_on').catch(() => {}); }, 10000);
   const handlerStartedAt = Date.now();
   let replySent = false;
   try {
@@ -1658,6 +1843,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
           await failLog(env, 'deterministic_send', { psid, error: handler.name + ' handled but no outbound sent' });
           try { await scheduleAiRetry(env, psid, 'আমার রেজিস্ট্রেশন সম্পন্ন হয়েছে কিনা জানান'); }
           catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+          if (isSendRestricted(psid)) { try { await maybeSmsFallback(env, psid, text, true); } catch {} }
         }
         return;
       }
@@ -1702,8 +1888,9 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       try { await scheduleAiRetry(env, psid, text); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
       if (!waitingSent && (lastMessageSentAt.get(psid) || 0) < receivedAt) {
         const wSent = await send(env, psid, WAITING_MSG);
-        waitingSent = !!(wSent && wSent.ok); guard.waitingSent = waitingSent;
-        if (!waitingSent) await failLog(env, 'waiting_send', { psid, status: wSent?.status || 0, error: 'waiting send failed (fast AI failure)' });
+        waitingSent = !!(wSent && wSent.ok); guard.waitingSent = waitingSent; if (waitingSent && guard.stage < 1) guard.stage = 1;
+        if (!waitingSent) { await failLog(env, 'waiting_send', { psid, status: wSent?.status || 0, error: 'waiting send failed (fast AI failure)' });
+          if ((wSent as any)?.restricted) { try { await maybeSmsFallback(env, psid, text); } catch {} } }
       }
       reply = WAITING_MSG;
     }
@@ -1725,6 +1912,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       if (!replySent) {
         await failLog(env, 'reply_send', { psid, status: sent?.status || 0, error: 'reply send failed' });
         try { await scheduleAiRetry(env, psid, text); } catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+        if ((sent as any)?.restricted) { try { await maybeSmsFallback(env, psid, text); } catch {} }
       }
     } else replySent = true;
     // Completed lead: single full-info message OR info spread across messages.
@@ -1879,11 +2067,57 @@ async function processQueue(env: Env, psid: string) {
   if (!batchFailed && left && left.n > 0) await processQueue(env, psid);
 }
 
+// Ira 2026-12-21 07:48 + 07:54 MST: "don't accept photo or anything
+// without text" — exact fallback: NON_TEXT_REPLY above. Design: user
+// sends anything without text (photo/CV/audio/sticker/like/attachment)
+// -> AI first tries to say this dynamically in its own wording (same
+// meaning); if AI says nothing within 15 seconds, send the exact
+// fallback and NO AI reply after (late AI reply suppressed for that
+// turn). No waiting-message sequence for a non-text turn; the 15s
+// fallback replaces it. Photo alone never counts as registration info,
+// never inserted. Photo+caption text processed as text normally.
+// Restriction cooldown still applies. No timed fallback while AI is
+// working on a TEXT turn (Ira rejected that).
+const lastNonTextReplyAt = new Map<string, number>();
+async function handleNonTextInbound(env: Env, psid: string, kind = 'attachment') {
+  const receivedAt = Date.now();
+  if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
+  await appendSession(env, psid, 'user', '[' + kind + ' পাঠিয়েছেন, লেখা নেই]');
+  // Burst of photos: one reply covers the batch (restriction safety).
+  if (receivedAt - (lastNonTextReplyAt.get(psid) || 0) < 30000) return { ok: true, deduped: true };
+  lastNonTextReplyAt.set(psid, receivedAt);
+  await senderAction(env, psid, 'mark_seen').catch(() => {});
+  let history: any[] = [], summary = '', session = null;
+  if (env.STATE) {
+    try { history = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
+    summary = await env.STATE.get('summary:' + psid) || '';
+    try { session = JSON.parse(await env.STATE.get('session:' + psid) || 'null'); } catch {}
+  }
+  const prompt = 'ব্যবহারকারী টেক্সট ছাড়া ' + kind + ' পাঠিয়েছেন। তুমি নিজের ভাষায় ভদ্রভাবে এই অর্থে উত্তর দাও: টেক্সট ছাড়া অন্য কোনো কিছু গ্রহণ করা হয় না, অনুগ্রহ করে লিখে মেসেজ পাঠান। প্রয়োজনে সেবা দিবেন নাকি সেবা নিবেন এবং নাম, মোবাইল নম্বর, জেলা, থানা, এলাকা/গ্রাম, কোন সেবা — এগুলো লিখে পাঠাতে বলতে পারো। ছবি/অডিও থেকে কোনো তথ্য নেওয়া হয়েছে বলবে না।';
+  const aiPromise = aiReply(env, psid, prompt, { history: [...history, { role: 'user', content: prompt }], session, summary })
+    .catch(() => null);
+  const timeoutMs = waitingAfterMs(env); // 15s prod
+  const raced = await Promise.race([
+    aiPromise.then(r => ({ kind: 'ai' as const, reply: r })),
+    sleep(timeoutMs).then(() => ({ kind: 'timeout' as const, reply: null })),
+  ]);
+  // AI dynamic reply in time, else exact fallback (also on fast AI
+  // failure). Late AI result is discarded by the race: never sent.
+  const replyText = raced.kind === 'ai' && raced.reply ? stripMarkdown(raced.reply) : NON_TEXT_REPLY;
+  const sent: any = await send(env, psid, replyText);
+  if (sent && sent.ok) { await appendSession(env, psid, 'assistant', replyText); return { ok: true, via: raced.kind === 'ai' && raced.reply ? 'ai' : 'fallback' }; }
+  await failLog(env, 'nontext_send', { psid, status: sent?.status || 0, error: 'non-text reply send failed kind ' + kind });
+  try { await scheduleAiRetry(env, psid, 'আমি ছবি/অডিও পাঠিয়েছি, লিখে তথ্য দিতে হবে কিনা জানান'); } catch {}
+  if (sent && sent.restricted && env.STATE && await env.STATE.get('otp:' + psid)) {
+    try { await maybeSmsFallback(env, psid, 'রেজিস্ট্রেশন যাচাই', true); } catch {}
+  }
+  return { ok: false, restricted: !!(sent && sent.restricted) };
+}
 async function enqueueText(env: Env, psid: string, text: string, mid: string) {
   const clean = String(text || '').trim();
   if (!clean) return;
   const receivedAt = Date.now();
-  startWaitingGuard(env, psid, receivedAt); // 15s from receipt, before queue lock
+  startWaitingGuard(env, psid, receivedAt, clean); // 15s from receipt, before queue lock
   if (!env.DB) { await handleTextAI(env, psid, clean, receivedAt); return; }
   await senderAction(env, psid, 'mark_seen').catch(() => {});
   await senderAction(env, psid, 'typing_on').catch(() => {});
@@ -2146,8 +2380,14 @@ export default {
             }
             if (event.message && typeof event.message.text === 'string' && event.message.text.trim()) ctx.waitUntil(enqueueText(env, psid, event.message.text, mid));
             else if (event.message && event.message.quick_reply && (event.message.quick_reply.payload || event.message.quick_reply.title)) ctx.waitUntil(enqueueText(env, psid, event.message.quick_reply.title || event.message.quick_reply.payload, mid));
-            else if (event.message && (event.message.attachments || []).some((a: any) => a.type === 'audio')) ctx.waitUntil(send(env, psid, 'দয়া করে লিখে জানান।'));
-            // Ira: no reply for image/like/attachment-only messages.
+            else if (event.message) {
+              // Photo/CV/audio/sticker/like/attachment without text: reply
+              // asking for written info; never insert from photo (Ira).
+              const atts = event.message.attachments || [];
+              const kind = event.message.sticker_id ? 'sticker'
+                : atts.length ? String(atts[0].type || 'attachment') : 'like';
+              ctx.waitUntil(handleNonTextInbound(env, psid, kind));
+            }
             else if (event.postback && (event.postback.title || event.postback.payload)) ctx.waitUntil(enqueueText(env, psid, event.postback.title || event.postback.payload, mid));
           }
         }
