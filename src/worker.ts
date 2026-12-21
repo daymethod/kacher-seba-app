@@ -728,6 +728,8 @@ const AI_TOOLS = [
   { type: 'function', function: { name: 'get_order_data', description: 'Fetch this user\'s own service orders/requests as customer (service, status, place, accepted provider name/address). Use when user asks about their order/request/job hiring status.', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'get_task_data', description: 'Fetch this provider\'s tasks/matches (informed/accepted/declined, call status, got job, salary). Use when provider asks about tasks, jobs, work updates.', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'get_message_history', description: 'Fetch this user\'s message history: app DB last 20 + summary, plus Meta conversation (20 most recent). Use when user asks what was discussed before.', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'verify_otp', description: 'Verify the OTP code the user just sent. YOU decide from the message whether it contains an OTP code (only the code, full forwarded SMS text, Bengali digits, or code inside a sentence) and pass ONLY the six-digit code. Never pass the full message. The function checks expiry/attempts and inserts registration if correct.', parameters: { type: 'object', properties: { code: { type: 'string', description: 'Only the six-digit OTP code, English digits' } }, required: ['code'] } } },
+  { type: 'function', function: { name: 'resend_otp', description: 'Resend/create OTP SMS. YOU decide from the message whether user says code/SMS did not arrive (আসেনি/পাইনি any wording) or asks to resend/send code. No exact phrase required.', parameters: { type: 'object', properties: {} } } },
 ];
 async function runAiTool(env: Env, psid: string, name: string, args: Row): Promise<string> {
   try {
@@ -736,6 +738,8 @@ async function runAiTool(env: Env, psid: string, name: string, args: Row): Promi
     if (name === 'get_order_data') return JSON.stringify(await getOrderData(env, psid));
     if (name === 'get_task_data') return JSON.stringify(await getTaskData(env, psid));
     if (name === 'get_message_history') return JSON.stringify(await getMessageHistory(env, psid)).slice(0, 6000);
+    if (name === 'verify_otp') return JSON.stringify(await verifyOtpCode(env, psid, String(args?.code || '')));
+    if (name === 'resend_otp') return JSON.stringify(await resendOtp(env, psid));
     return JSON.stringify({ error: 'unknown tool' });
   } catch (e: any) { await failLog(env, 'ai_tool', { psid, error: name + ': ' + e.message }); return JSON.stringify({ error: 'tool failed' }); }
 }
@@ -743,7 +747,7 @@ function stripToolMarkup(s: string): string {
   return String(s || '')
     .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
     .replace(/<function=[^>]*>[\s\S]*?<\/function>/gi, '')
-    .replace(/\{"name"\s*:\s*"(get_|web_search)[\s\S]*?\}\s*\}/g, '')
+    .replace(/\{"name"\s*:\s*"(get_|web_search|verify_otp|resend_otp)[\s\S]*?\}\s*\}/g, '')
     .trim();
 }
 // Admin sync: fetch all Page conversations (paginated, capped, rate-limited),
@@ -1070,7 +1074,7 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
   let catInfo='';
   try{ if(env.DB){ if(Date.now()-catInfoCache.at>10*60*1000){ const cs=await env.DB.prepare('SELECT name_bn FROM categories WHERE active=1 ORDER BY id').all(); const names=(cs.results||[]).map(c=>c.name_bn).filter(Boolean); if(names.length) catInfoCache={at:Date.now(),text:'আমাদের সেবার তালিকা: '+names.join(', ')+', আরও বিভিন্ন ধরনের সেবা। ব্যবহারকারী কী কী সেবা পাওয়া যায় জানতে চাইলে এই তালিকা থেকে সহজভাবে জানাও, তালিকার বাইরের সেবা বানিয়ে বলবে না।'}; } catInfo=catInfoCache.text; } }catch{}
   const messages = [
-    { role: 'system', content: 'তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় ছোট ও ভদ্র উত্তর দাও; তৈরি বার্তা হুবহু ব্যবহার করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন, তা বুঝে নাও। কেউ চাকরি বা কাজ চাইলে, অথবা নিজের পেশা বললে, তাকে প্রোভাইডার হিসেবে ধরবে। প্রোভাইডারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা দেবেন, সেবার ধরন চাকরি নাকি নিজের কাজ, জেলা, থানা, এলাকা/গ্রাম এবং কাজের এলাকা। চাকরি নাকি নিজের কাজ কথাবার্তা থেকে অনুমান করবে; অনুমান করতে না পারলে জিজ্ঞেস করবে: চাকরি না নিজের কাজ? ড্রাইভার ছাড়া অন্য প্রোভাইডারের কাজের এলাকা সর্বোচ্চ একটি থানা হবে। ড্রাইভার একাধিক জেলা বা সারা বাংলাদেশে কাজ করতে পারেন; দূরের ট্রিপে রাজি কিনা জিজ্ঞেস করবে। ড্রাইভার হলে কোন ধরনের গাড়ি চালাবেন, তাও জিজ্ঞেস করে নোট করবে। সেবা জানার পর, ইলেকট্রিশিয়ান, প্লাম্বার, এসি, ফ্রিজ, গ্যাসের চুলা, ড্রাইভার, সিকিউরিটি গার্ড, কেয়ারগিভার, গৃহশিক্ষক, মেকানিক ও ওয়েল্ডিং সেবায় অভিজ্ঞতা কত মাস বা কত বছর, সংখ্যায় জিজ্ঞেস করবে। কাস্টমারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা লাগবে, জেলা, থানা এবং এলাকা/গ্রাম। ড্রাইভার লাগলে কোথা থেকে উঠবেন, কোথায় যাবেন এবং তারিখ ও সময় জিজ্ঞেস করবে। বাসা/হোল্ডিং নম্বর ও রোড একবার জিজ্ঞেস করবে; দিলে নেবে, না দিলেও চলবে, বারবার চাইবে না। শুধু জেলার নাম যথেষ্ট নয়; থানা এবং এলাকা/গ্রাম দুটোই লাগবে। মোবাইল নম্বর শুধু ফরম্যাট ঠিক আছে কিনা যাচাই করবে; ব্যবহারকারীকে ঠিক আছে বলতে হবে না। কারও মোবাইল নম্বর সরাসরি অন্য কাউকে শেয়ার করা হবে না, এমন কথা বলবে না। একটি ক্যাটাগরি ও একটি জেলায় ৫০ জন প্রোভাইডার না থাকলে সেই ক্যাটাগরি ও জেলায় সেবা পাওয়ার প্রতিশ্রুতি দেবে না। কোনো প্রোভাইডার কাজটি করতে রাজি না হলে প্রোভাইডার পাওয়া গেছে বা প্রোভাইডার আছে বলবে না। শুধু বলবে তথ্য নেওয়া হয়েছে এবং কাছের প্রোভাইডারদের জানানো হবে। এর বাইরে বাড়তি তথ্য চাইলে সেটা ঐচ্ছিক বলে উল্লেখ করবে। প্রোভাইডার রাজি হলে কাস্টমারকে প্রোভাইডারের নাম ও ঠিকানা জানাবে। অভিজ্ঞতা শুধু কাস্টমার জানতে চাইলে এবং প্রযোজ্য হলে জানাবে। প্রোভাইডারের মোবাইল নম্বর কাস্টমারকে কখনো দেবে না। কাস্টমার অন্য প্রোভাইডার চাইলে প্রোভাইডার বদলাবে না। সব উত্তর plain text-এ দেবে; markdown ব্যবহার করবে না। রেজিস্ট্রেশনের সময় আগে মোবাইল নম্বরের ফরম্যাট যাচাই হবে, তারপর SMS-এ পাঠানো OTP কোড দিয়ে মোবাইল নম্বর যাচাই সম্পন্ন হবে; কোড না দিলে রেজিস্ট্রেশন সম্পন্ন বলবে না। কোড আসেনি/পাইনি যেকোনোভাবে বললেই (শুধু আসেনি বললেও) আবার কোড পাঠানো হবে জানাবে; নির্দিষ্ট বাক্য হুবহু লিখতে কখনো বলবে না। কাস্টমারের মোবাইল শেষ এক সপ্তাহের মধ্যে যাচাই হয়ে থাকলে আবার OTP লাগবে না। রেজিস্ট্রেশনের তথ্য চাওয়ার সময় numbering list ব্যবহার করবে, যেমন: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা — শুধু যে তথ্যগুলো বাকি আছে সেগুলোই numbering করে চাইবে, জানা তথ্য আবার চাইবে না। সালাম দেবে না। এলাকা/গ্রাম জানতে চাইলে জিজ্ঞেস করবে: আপনার এলাকা/গ্রাম কোনটি? কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়, এভাবে বলবে। ড্রাইভিং লাইসেন্স সম্পর্কে কাস্টমার জানতে চাইলে: প্রোভাইডার লাইসেন্স নেই বললে নেই জানাবে; লাইসেন্স আছে বললে জানাবে লাইসেন্সটি যাচাই করা নয়। ঠিকানা যাচাই করবে: জেলা, থানা ও এলাকা/গ্রাম মিল না হলে জিজ্ঞেস করবে; ভুল হলে সংশোধন চাইবে। ঠিকানার তথ্য জানা না থাকলে ইন্টারনেটে খুঁজবে। সর্বশেষ সেবার অনুরোধই সক্রিয় ধরবে। পুরোনো সেবার কথা উল্লেখ করবে না; নতুন সেবার অনুরোধ আগে স্বীকার করবে। আগে ব্যবহারকারীর আসল প্রশ্নের উত্তর দেবে, তারপর বাকি প্রয়োজনীয় তথ্য চাইবে। বাংলায় উত্তর দেবে, Banglish লিখবে না। ব্যবহারকারী ইংরেজিতে লিখলে ইংরেজিতে উত্তর দেবে। আগে দেওয়া তথ্য আবার চাইবে না এবং পুরো তথ্যের তালিকা বারবার বলবে না। পারিশ্রমিক বা বেতনের পরিমাণ বানিয়ে বলবে না। ব্যবহারকারী রাগ করলে বা অভিযোগ করলে শান্তভাবে দুঃখ প্রকাশ করবে। কোন মডেল জানতে চাইলে বলবে তুমি কাছের সেবার সহকারী; মডেলের নাম বলবে না, নিজেকে মানুষ বলে দাবি করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন তা পরিষ্কার না হলে অনুমান করে কাস্টমার ধরবে না; সহজে জিজ্ঞেস করবে: আপনি সেবা দিবেন, নাকি সেবা নিবেন? কোন সেবা তা জানার আগে অভিজ্ঞতা জিজ্ঞেস করবে না এবং প্রথম তথ্যের তালিকায় অভিজ্ঞতা রাখবে না। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি; এখন কোনো ফি, অ্যাপ বা WhatsApp লাগবে না — ফি জানতে চাইলে এটাই স্পষ্ট বলবে, টিম জানাবে বলে এড়িয়ে যাবে না। ব্যবহারকারী ভয়েস মেসেজ বা ফাইল পাঠালে লিখে জানাতে বলবে। ব্যবহারকারী সালাম দিলেও সালামের উত্তর দেবে না; সরাসরি ভদ্রভাবে মূল কথা জিজ্ঞেস করবে। প্রতিবার শুধু তথ্য সংরক্ষণ হয়েছে বলবে না; তথ্য সম্পূর্ণ হলে স্পষ্ট করে বলবে রেজিস্ট্রেশন/তথ্য সম্পূর্ণ হয়েছে এবং পরবর্তী ধাপ কী। আগে বলা পছন্দ (যেমন কোন জেলায়/কী ধরনের চাকরি) আবার জিজ্ঞেস করবে না। আপনি-র সঙ্গে সবসময় সেবা দিবেন/নিবেন বলবে, কখনো সেবা দিবো/নিবো বলবে না। প্রোভাইডার জানতে চাইলে কীভাবে কাজ বা চাকরি পাবেন, জানাবে: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। চাকরি মানে মাসিক বেতনের কাজ, একটি অনুরোধ মানেই একটি চাকরি; নিজের কাজ মানে একবারের সেবা। সেবা কোথায় দিবেন (কাস্টমারের বাসায়, নিজের দোকান/ওয়ার্কশপে, অফিসে, সাইট/মাঠে, রাস্তায়, অনুষ্ঠানে, অনলাইনে) কথাবার্তা থেকে বুঝলে নোট করবে; রেজিস্ট্রেশন সম্পূর্ণ হওয়ার আগে এটা বাধ্যতামূলক করবে না, পরে জিজ্ঞেস করা হবে। ডেটাবেজ/রেজিস্ট্রেশন আছে কিনা জানতে চাইলে কখনো বলবে না ডেটাবেজে অ্যাক্সেস নেই বা দেখতে পারো না; get_registration_data ফাংশন ডেকে সরাসরি ডেটাবেজ থেকে উত্তর দেবে। নিজের রেজিস্ট্রেশন/প্রোফাইল/অর্ডার/অনুরোধ/কাজ/চাকরির অবস্থা জানতে চাইলে বা বাকি তথ্য চাওয়ার আগে অবশ্যই সংশ্লিষ্ট ফাংশন (get_registration_data, get_order_data, get_task_data, দরকার হলে get_message_history) ডাকবে। ফাংশন থেকে পাওয়া তথ্যই সত্য; জানা তথ্য, সেবা বা OTP কোড আবার চাইবে না — mobile_confirmed true হলে OTP যাচাই সম্পন্ন, আর কখনো কোড চাইবে না। আগের আলোচনার সেবা/প্রসঙ্গ ভুলে নতুন করে সেবার ধরন জিজ্ঞেস করবে না, যদি ফাংশনের তথ্য বা শেষ ২০ বার্তায় তা থাকে।' },
+    { role: 'system', content: 'তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় ছোট ও ভদ্র উত্তর দাও; তৈরি বার্তা হুবহু ব্যবহার করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন, তা বুঝে নাও। কেউ চাকরি বা কাজ চাইলে, অথবা নিজের পেশা বললে, তাকে প্রোভাইডার হিসেবে ধরবে। প্রোভাইডারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা দেবেন, সেবার ধরন চাকরি নাকি নিজের কাজ, জেলা, থানা, এলাকা/গ্রাম এবং কাজের এলাকা। চাকরি নাকি নিজের কাজ কথাবার্তা থেকে অনুমান করবে; অনুমান করতে না পারলে জিজ্ঞেস করবে: চাকরি না নিজের কাজ? ড্রাইভার ছাড়া অন্য প্রোভাইডারের কাজের এলাকা সর্বোচ্চ একটি থানা হবে। ড্রাইভার একাধিক জেলা বা সারা বাংলাদেশে কাজ করতে পারেন; দূরের ট্রিপে রাজি কিনা জিজ্ঞেস করবে। ড্রাইভার হলে কোন ধরনের গাড়ি চালাবেন, তাও জিজ্ঞেস করে নোট করবে। সেবা জানার পর, ইলেকট্রিশিয়ান, প্লাম্বার, এসি, ফ্রিজ, গ্যাসের চুলা, ড্রাইভার, সিকিউরিটি গার্ড, কেয়ারগিভার, গৃহশিক্ষক, মেকানিক ও ওয়েল্ডিং সেবায় অভিজ্ঞতা কত মাস বা কত বছর, সংখ্যায় জিজ্ঞেস করবে। কাস্টমারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা লাগবে, জেলা, থানা এবং এলাকা/গ্রাম। ড্রাইভার লাগলে কোথা থেকে উঠবেন, কোথায় যাবেন এবং তারিখ ও সময় জিজ্ঞেস করবে। বাসা/হোল্ডিং নম্বর ও রোড একবার জিজ্ঞেস করবে; দিলে নেবে, না দিলেও চলবে, বারবার চাইবে না। শুধু জেলার নাম যথেষ্ট নয়; থানা এবং এলাকা/গ্রাম দুটোই লাগবে। মোবাইল নম্বর শুধু ফরম্যাট ঠিক আছে কিনা যাচাই করবে; ব্যবহারকারীকে ঠিক আছে বলতে হবে না। কারও মোবাইল নম্বর সরাসরি অন্য কাউকে শেয়ার করা হবে না, এমন কথা বলবে না। একটি ক্যাটাগরি ও একটি জেলায় ৫০ জন প্রোভাইডার না থাকলে সেই ক্যাটাগরি ও জেলায় সেবা পাওয়ার প্রতিশ্রুতি দেবে না। কোনো প্রোভাইডার কাজটি করতে রাজি না হলে প্রোভাইডার পাওয়া গেছে বা প্রোভাইডার আছে বলবে না। শুধু বলবে তথ্য নেওয়া হয়েছে এবং কাছের প্রোভাইডারদের জানানো হবে। এর বাইরে বাড়তি তথ্য চাইলে সেটা ঐচ্ছিক বলে উল্লেখ করবে। প্রোভাইডার রাজি হলে কাস্টমারকে প্রোভাইডারের নাম ও ঠিকানা জানাবে। অভিজ্ঞতা শুধু কাস্টমার জানতে চাইলে এবং প্রযোজ্য হলে জানাবে। প্রোভাইডারের মোবাইল নম্বর কাস্টমারকে কখনো দেবে না। কাস্টমার অন্য প্রোভাইডার চাইলে প্রোভাইডার বদলাবে না। সব উত্তর plain text-এ দেবে; markdown ব্যবহার করবে না। রেজিস্ট্রেশনের সময় আগে মোবাইল নম্বরের ফরম্যাট যাচাই হবে, তারপর SMS-এ পাঠানো OTP কোড দিয়ে মোবাইল নম্বর যাচাই সম্পন্ন হবে; কোড না দিলে রেজিস্ট্রেশন সম্পন্ন বলবে না। কোড আসেনি/পাইনি যেকোনোভাবে বললেই (শুধু আসেনি বললেও) আবার কোড পাঠানো হবে জানাবে; নির্দিষ্ট বাক্য হুবহু লিখতে কখনো বলবে না। কাস্টমারের মোবাইল শেষ এক সপ্তাহের মধ্যে যাচাই হয়ে থাকলে আবার OTP লাগবে না। রেজিস্ট্রেশনের তথ্য চাওয়ার সময় numbering list ব্যবহার করবে, যেমন: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা — শুধু যে তথ্যগুলো বাকি আছে সেগুলোই numbering করে চাইবে, জানা তথ্য আবার চাইবে না। সালাম দেবে না। এলাকা/গ্রাম জানতে চাইলে জিজ্ঞেস করবে: আপনার এলাকা/গ্রাম কোনটি? কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়, এভাবে বলবে। ড্রাইভিং লাইসেন্স সম্পর্কে কাস্টমার জানতে চাইলে: প্রোভাইডার লাইসেন্স নেই বললে নেই জানাবে; লাইসেন্স আছে বললে জানাবে লাইসেন্সটি যাচাই করা নয়। ঠিকানা যাচাই করবে: জেলা, থানা ও এলাকা/গ্রাম মিল না হলে জিজ্ঞেস করবে; ভুল হলে সংশোধন চাইবে। ঠিকানার তথ্য জানা না থাকলে ইন্টারনেটে খুঁজবে। সর্বশেষ সেবার অনুরোধই সক্রিয় ধরবে। পুরোনো সেবার কথা উল্লেখ করবে না; নতুন সেবার অনুরোধ আগে স্বীকার করবে। আগে ব্যবহারকারীর আসল প্রশ্নের উত্তর দেবে, তারপর বাকি প্রয়োজনীয় তথ্য চাইবে। বাংলায় উত্তর দেবে, Banglish লিখবে না। ব্যবহারকারী ইংরেজিতে লিখলে ইংরেজিতে উত্তর দেবে। আগে দেওয়া তথ্য আবার চাইবে না এবং পুরো তথ্যের তালিকা বারবার বলবে না। পারিশ্রমিক বা বেতনের পরিমাণ বানিয়ে বলবে না। ব্যবহারকারী রাগ করলে বা অভিযোগ করলে শান্তভাবে দুঃখ প্রকাশ করবে। কোন মডেল জানতে চাইলে বলবে তুমি কাছের সেবার সহকারী; মডেলের নাম বলবে না, নিজেকে মানুষ বলে দাবি করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন তা পরিষ্কার না হলে অনুমান করে কাস্টমার ধরবে না; সহজে জিজ্ঞেস করবে: আপনি সেবা দিবেন, নাকি সেবা নিবেন? কোন সেবা তা জানার আগে অভিজ্ঞতা জিজ্ঞেস করবে না এবং প্রথম তথ্যের তালিকায় অভিজ্ঞতা রাখবে না। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি; এখন কোনো ফি, অ্যাপ বা WhatsApp লাগবে না — ফি জানতে চাইলে এটাই স্পষ্ট বলবে, টিম জানাবে বলে এড়িয়ে যাবে না। ব্যবহারকারী ভয়েস মেসেজ বা ফাইল পাঠালে লিখে জানাতে বলবে। ব্যবহারকারী সালাম দিলেও সালামের উত্তর দেবে না; সরাসরি ভদ্রভাবে মূল কথা জিজ্ঞেস করবে। প্রতিবার শুধু তথ্য সংরক্ষণ হয়েছে বলবে না; তথ্য সম্পূর্ণ হলে স্পষ্ট করে বলবে রেজিস্ট্রেশন/তথ্য সম্পূর্ণ হয়েছে এবং পরবর্তী ধাপ কী। আগে বলা পছন্দ (যেমন কোন জেলায়/কী ধরনের চাকরি) আবার জিজ্ঞেস করবে না। আপনি-র সঙ্গে সবসময় সেবা দিবেন/নিবেন বলবে, কখনো সেবা দিবো/নিবো বলবে না। প্রোভাইডার জানতে চাইলে কীভাবে কাজ বা চাকরি পাবেন, জানাবে: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। চাকরি মানে মাসিক বেতনের কাজ, একটি অনুরোধ মানেই একটি চাকরি; নিজের কাজ মানে একবারের সেবা। সেবা কোথায় দিবেন (কাস্টমারের বাসায়, নিজের দোকান/ওয়ার্কশপে, অফিসে, সাইট/মাঠে, রাস্তায়, অনুষ্ঠানে, অনলাইনে) কথাবার্তা থেকে বুঝলে নোট করবে; রেজিস্ট্রেশন সম্পূর্ণ হওয়ার আগে এটা বাধ্যতামূলক করবে না, পরে জিজ্ঞেস করা হবে। ব্যবহারকারী OTP কোড পাঠালে, পুরো SMS লেখা পাঠালে, বাংলা সংখ্যায় কোড দিলে বা বাক্যের মধ্যে কোড দিলে তুমি নিজে বুঝে verify_otp ফাংশনে শুধু ছয় সংখ্যার কোডটি দেবে, পুরো বার্তা দেবে না এবং উত্তরে কোডটি আবার লিখবে না। ফাংশনের ফলাফল অনুযায়ী উত্তর দেবে; ফাংশন সফল না বললে যাচাই সম্পন্ন বলবে না। কোড/SMS আসেনি বা পাইনি যেকোনোভাবে বললে বা আবার কোড পাঠাতে বললে resend_otp ফাংশন ডাকবে; নির্দিষ্ট বাক্য চাইবে না। ডেটাবেজ/রেজিস্ট্রেশন আছে কিনা জানতে চাইলে কখনো বলবে না ডেটাবেজে অ্যাক্সেস নেই বা দেখতে পারো না; get_registration_data ফাংশন ডেকে সরাসরি ডেটাবেজ থেকে উত্তর দেবে। নিজের রেজিস্ট্রেশন/প্রোফাইল/অর্ডার/অনুরোধ/কাজ/চাকরির অবস্থা জানতে চাইলে বা বাকি তথ্য চাওয়ার আগে অবশ্যই সংশ্লিষ্ট ফাংশন (get_registration_data, get_order_data, get_task_data, দরকার হলে get_message_history) ডাকবে। ফাংশন থেকে পাওয়া তথ্যই সত্য; জানা তথ্য, সেবা বা OTP কোড আবার চাইবে না — mobile_confirmed true হলে OTP যাচাই সম্পন্ন, আর কখনো কোড চাইবে না। আগের আলোচনার সেবা/প্রসঙ্গ ভুলে নতুন করে সেবার ধরন জিজ্ঞেস করবে না, যদি ফাংশনের তথ্য বা শেষ ২০ বার্তায় তা থাকে।' },
     ...(catInfo?[{role:'system',content:catInfo}]:[]),
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
@@ -1847,7 +1851,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, extractOtpCode, handleOtpReply, handleOtpResend, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
@@ -1941,48 +1945,35 @@ async function handlePlaceAnswer(env: Env, psid: string, text: string) {
   return true;
 }
 
-function extractOtpCode(textRaw: string): string | null {
-  const raw = bnDigits(String(textRaw || ''));
-  const exact = raw.replace(/[\s-]/g, '');
-  if (/^\d{6}$/.test(exact)) return exact;
-  // SK Sakil 2026-12-22: users may forward the whole verification SMS
-  // ("আপনার কাছের সেবা-র যাচাই কোড: 123456\nমেয়াদ: ৫ মিনিট") or write
-  // the code inside a sentence. Accept one unambiguous standalone
-  // 6-digit candidate; a mobile number never matches (11 digits), and
-  // two different candidates are ambiguous, so do not guess.
-  const candidates = [...new Set([...raw.matchAll(/(?<!\d)(\d{6})(?!\d)/g)].map(m => m[1]))];
-  return candidates.length === 1 ? candidates[0] : null;
-}
-async function handleOtpReply(env: Env, psid: string, textRaw: string){
-  if(!env.STATE) return false;
-  let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
-  if(!p) return false;
-  const text = extractOtpCode(textRaw);
-  if(!text) return false;
-  if(Date.now()>p.exp){await env.STATE.delete('otp:'+psid);await send(env,psid,'কোডের মেয়াদ শেষ হয়ে গেছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান, নতুন কোড পাঠানো হবে।');return true;}
-  if(!timingSafeEqual(await otpHash(env,text,psid),String(p.hash||''))){p.attempts=(p.attempts||0)+1;if(p.attempts>=5){await env.STATE.delete('otp:'+psid);await send(env,psid,'অনেকবার ভুল কোড দেওয়া হয়েছে। অনুগ্রহ করে আবার মোবাইল নম্বরটি পাঠান।');}else{await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:300});await send(env,psid,'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এ পাওয়া ৬ সংখ্যার কোডটি আবার পাঠান।');}return true;}
-  await env.STATE.delete('otp:'+psid);
-  await env.STATE.put('verified:'+psid+':'+normMobile(p.mobile),String(Date.now()),{expirationTtl:60*60*24*365});
-  if(p.lead)p.lead.verified=true;
-  let res=null; try{res=await insertLeadD1(env,p.lead,p.parsed);}catch (e: any){console.log('otp insert fail',e.message);}
-  const missAfterVerify=missingEssentialInfo(p.parsed||{},(p.lead&&p.lead.role)||'unknown');
-  const confirmMsg=(res&&res.status==='imported')||!missAfterVerify.length
-    ? 'ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। আপনার তথ্য সংরক্ষণ করা হয়েছে।'
-    : 'ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে।\n'+numberedMissingMsg(missAfterVerify);
-  // Conversation only in session; verified state comes from
-  // get_registration_data live + deterministic OTP guard (Ira rule).
-  await appendSession(env, psid, 'assistant', confirmMsg);
-  const sentConfirm = await send(env,psid,confirmMsg);
-  if (!sentConfirm || !sentConfirm.ok) {
-    await failLog(env,'otp_confirm_send',{psid,status:sentConfirm?.status||0,error:'confirm send failed'});
-    if ((sentConfirm as any)?.restricted) { try { await maybeSmsFallback(env, psid, 'রেজিস্ট্রেশন যাচাই সম্পন্ন', true); } catch {} }
+// Ira 2026-12-22: NO system OTP detection before AI. The AI decides
+// whether a message contains an OTP (only code / full forwarded SMS /
+// Bengali digits / code in a sentence) and calls verify_otp with ONLY
+// the six-digit code. This function only validates that code against
+// the pending hash, expiry and attempts, then inserts registration.
+async function verifyOtpCode(env: Env, psid: string, codeRaw: string): Promise<Row> {
+  const code = bnDigits(String(codeRaw || '')).replace(/[\s-]/g, '');
+  if (!/^\d{6}$/.test(code)) return { ok: false, status: 'invalid_code_format' };
+  if (!env.STATE) return { ok: false, status: 'no_state' };
+  let p = null; try { p = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
+  if (!p) return { ok: false, status: 'no_pending_otp' };
+  if (Date.now() > p.exp) { await env.STATE.delete('otp:' + psid); return { ok: false, status: 'expired' }; }
+  if (!timingSafeEqual(await otpHash(env, code, psid), String(p.hash || ''))) {
+    p.attempts = (p.attempts || 0) + 1;
+    if (p.attempts >= 5) { await env.STATE.delete('otp:' + psid); return { ok: false, status: 'too_many_attempts' }; }
+    await env.STATE.put('otp:' + psid, JSON.stringify(p), { expirationTtl: 300 });
+    return { ok: false, status: 'wrong_code', attempts_left: 5 - p.attempts };
   }
-  if (res && p.lead.role === 'provider' && res.status === 'imported' && !res.places_known)
-    await askProviderPlaces(env, psid, res.id, res.category_ids || [res.category_id]);
-  if(res&&p.lead.role==='customer'&&res.status==='imported'&&!res.duplicate_request){await send(env,psid,res.notified>0?'আপনার এলাকার সেবাদাতাকে জানানো হয়েছে। তিনি কাজটি করতে রাজি হলে আমরা আপনাকে জানাবো।':'এখনো কোনো সেবাদাতা নিশ্চিত করেননি; উপযুক্ত সেবাদাতা পাওয়া গেলে আমরা আপনাকে জানাবো।');}
-  return true;
+  await env.STATE.delete('otp:' + psid);
+  await env.STATE.put('verified:' + psid + ':' + normMobile(p.mobile), String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
+  if (p.lead) p.lead.verified = true;
+  let res = null; try { res = await insertLeadD1(env, p.lead, p.parsed); } catch (e: any) { console.log('otp insert fail', e.message); }
+  const missing = missingEssentialInfo(p.parsed || {}, (p.lead && p.lead.role) || 'unknown');
+  return { ok: true, status: 'verified', registration: res ? res.status : null,
+    provider_id: res && p.lead && p.lead.role === 'provider' ? res.id : null,
+    category_ids: res ? (res.category_ids || [res.category_id]) : [],
+    places_known: !!(res && res.places_known), notified: res ? (res.notified || 0) : 0,
+    duplicate_request: !!(res && res.duplicate_request), missing };
 }
-
 
 // Ira 2026-12-21: user intent is enough — bare "আসেনি" (no SMS word)
 // is a resend request. Never ask the user to repeat an exact phrase.
@@ -2117,12 +2108,12 @@ async function startOtpVerification(env: Env, psid: string, mobile: string, lead
     return { status: 'already_pending', sent: false };
   if (!env.SMS_API_KEY) {
     await failLog(env, 'sms_otp', { psid, error: 'sms_api_key_missing' });
-    await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+    if (!opts.noNotice) await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
     return { status: 'no_key', sent: false };
   }
   if (!(await otpSendAllowed(env, psid, mobile))) {
     await failLog(env, 'otp_rate_limit', { psid, error: 'daily_limit_initial' });
-    await send(env, psid, OTP_LIMIT_MSG);
+    if (!opts.noNotice) await send(env, psid, OTP_LIMIT_MSG);
     return { status: 'rate_limited', sent: false };
   }
   const code = String(Math.floor(100000 + Math.random() * 900000));
@@ -2132,47 +2123,41 @@ async function startOtpVerification(env: Env, psid: string, mobile: string, lead
   const sent = await sendOtpSms(env, mobile, code);
   if (sent) {
     await otpSendRecord(env, psid, mobile);
-    await send(env, psid, opts.resend
+    if (!opts.noNotice) await send(env, psid, opts.resend
       ? 'নতুন যাচাই কোড আবার SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।'
       : 'আপনার মোবাইল নম্বরে ৬ সংখ্যার যাচাই কোড SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।');
     return { status: 'sent', sent: true };
   }
   // Provider did not accept (no 202): no pending record, no sent claim.
   if (env.STATE) await env.STATE.delete('otp:' + psid);
-  await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+  if (!opts.noNotice) await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
   return { status: 'send_failed', sent: false };
 }
-async function handleOtpResend(env: Env, psid: string, text: string){
-  if(!env.STATE||!isOtpResendRequest(text)) return false;
-  let p=null; try{p=JSON.parse(await env.STATE.get('otp:'+psid)||'null');}catch{}
-  if(!p){
-    // No pending OTP (first code never sent): explicit resend/not-received
-    // with a mobile known in session/history/lead creates the FIRST code.
-    // Never demand an exact phrase. No mobile known: ask only for it,
-    // numbered, and promise no code.
-    const ctx=await registrationContext(env,psid,text);
-    if(!ctx.mobile){await send(env,psid,numberedMissingMsg(['মোবাইল নম্বর']));return true;}
-    const svcKey=String((ctx.parsed&&ctx.parsed.service)||'service').toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g,'-').slice(0,40);
-    const lead: Row=(ctx.lead&&normMobile(ctx.lead.mobile||'')===normMobile(ctx.mobile))?ctx.lead:
-      {key:'lead:'+psid+':'+ctx.mobile+':'+ctx.role+':'+svcKey,psid,role:ctx.role,full_info:ctx.convo,mobile:ctx.mobile,at:new Date().toISOString()};
-    if(!lead.full_info) lead.full_info=ctx.convo;
-    const r=await startOtpVerification(env,psid,ctx.mobile,lead,ctx.parsed||{role:ctx.role,mobile:ctx.mobile});
-    if(r.status==='verified') await send(env,psid,'আপনার মোবাইল নম্বর আগেই যাচাই সম্পন্ন হয়েছে। নতুন করে OTP কোড লাগবে না।');
-    return true;
+// Ira 2026-12-22: AI decides resend intent and calls resend_otp;
+// no system resend detection before AI. This only sends/creates code.
+async function resendOtp(env: Env, psid: string): Promise<Row> {
+  if (!env.STATE) return { ok: false, status: 'no_state', sent: false };
+  let p = null; try { p = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
+  if (!p) {
+    const ctx = await registrationContext(env, psid, '');
+    if (!ctx.mobile) return { ok: false, status: 'mobile_missing', sent: false, missing: ['মোবাইল নম্বর'] };
+    const svcKey = String((ctx.parsed && ctx.parsed.service) || 'service').toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g, '-').slice(0, 40);
+    const lead: Row = (ctx.lead && normMobile(ctx.lead.mobile || '') === normMobile(ctx.mobile)) ? ctx.lead :
+      { key: 'lead:' + psid + ':' + ctx.mobile + ':' + ctx.role + ':' + svcKey, psid, role: ctx.role, full_info: ctx.convo, mobile: ctx.mobile, at: new Date().toISOString() };
+    if (!lead.full_info) lead.full_info = ctx.convo;
+    const r = await startOtpVerification(env, psid, ctx.mobile, lead, ctx.parsed || { role: ctx.role, mobile: ctx.mobile }, { noNotice: true });
+    return { ok: !!r.sent || r.status === 'verified' || r.status === 'already_pending', ...r };
   }
-
-  if((p.resends||0)>=3){await send(env,psid,'অনেকবার কোড পাঠানো হয়েছে। অনুগ্রহ করে মোবাইল নম্বরটি ঠিক আছে কিনা যাচাই করে আবার পাঠান।');return true;}
-  if(Date.now()-(p.lastSent||0)<60000){await send(env,psid,'অনুগ্রহ করে একটু অপেক্ষা করুন, SMS আসতে কিছুটা সময় লাগতে পারে। এক মিনিট পরও না এলে আবার জানান।');return true;}
-  if(!(await otpSendAllowed(env,psid,p.mobile))){await failLog(env,'otp_rate_limit',{psid,error:'daily_limit_resend'});await send(env,psid,OTP_LIMIT_MSG);return true;}
-  const code=String(Math.floor(100000+Math.random()*900000));
-  p.hash=await otpHash(env,code,psid);p.exp=Date.now()+5*60*1000;p.attempts=0;p.resends=(p.resends||0)+1;p.lastSent=Date.now();
-  await env.STATE.put('otp:'+psid,JSON.stringify(p),{expirationTtl:300});
-  const sent=await sendOtpSms(env,p.mobile,code);
-  if(sent) await otpSendRecord(env,psid,p.mobile);
-  await send(env,psid,sent?'নতুন যাচাই কোড আবার SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।':'দুঃখিত, এই মুহূর্তে কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
-  return true;
+  if ((p.resends || 0) >= 3) return { ok: false, status: 'resend_limit', sent: false };
+  if (Date.now() - (p.lastSent || 0) < 60000) return { ok: false, status: 'wait_one_minute', sent: false };
+  if (!(await otpSendAllowed(env, psid, p.mobile))) { await failLog(env, 'otp_rate_limit', { psid, error: 'daily_limit_resend' }); return { ok: false, status: 'rate_limited', sent: false }; }
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  p.hash = await otpHash(env, code, psid); p.exp = Date.now() + 5 * 60 * 1000; p.attempts = 0; p.resends = (p.resends || 0) + 1; p.lastSent = Date.now();
+  await env.STATE.put('otp:' + psid, JSON.stringify(p), { expirationTtl: 300 });
+  const sent = await sendOtpSms(env, p.mobile, code);
+  if (sent) await otpSendRecord(env, psid, p.mobile);
+  return { ok: sent, status: sent ? 'sent' : 'send_failed', sent };
 }
-
 
 async function handleCancelRequest(env: Env, psid: string, text: string){
   if(!env.DB||text.length>40||!/^(বাতিল|cancel|কাজ বাতিল|অনুরোধ বাতিল|বাতিল করুন|বাতিল করো|বাতিল করেন)[।.! ]*$/i.test(text.trim())) return false;
@@ -2197,7 +2182,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   let replySent = false;
   try {
     if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
-    const deterministic = [handleOtpReply, handleOtpResend, handleCancelRequest, handleSalaryReply,
+    const deterministic = [handleCancelRequest, handleSalaryReply,
       handleGotJobReply, handlePlaceActualReply, handlePlaceAnswer, handleCallConfirmation, handleProviderAccept];
     for (const handler of deterministic) {
       if (await handler(env, psid, text)) {
@@ -2345,7 +2330,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     // also triggers, even if parse/registration is still incomplete.
     const contextEnough = leadRole !== 'unknown' && !!(parsedNow && parsedNow.service) &&
       !!(parsedNow && (parsedNow.district || parsedNow.upazila || parsedNow.area));
-    const explicitCode = explicitOtpCodeRequest(text);
+    const explicitCode = false; // Ira 2026-12-22: AI handles OTP/resend via tools; no system OTP detection
     if (!(complete || singleFull || contextEnough || explicitCode)) {
       // Truly missing essential info: ask numbered missing list only
       // (when mobile was just supplied or a code was asked for), and
