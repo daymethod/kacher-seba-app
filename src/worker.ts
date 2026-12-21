@@ -219,25 +219,33 @@ function parsePlaceAnswer(text: string, allowed: string[]): string[] {
   for (const m of t.matchAll(/\b([1-7])\b/g)) { const c = allowed[Number(m[1]) - 1]; if (c) out.add(c); }
   return [...out].filter(c => allowed.includes(c));
 }
-async function appendSession(env: Env, psid: string, role: string, content: string, summaryNote?: string) {
+// Ira 2026-12-21: "If AI get necessary info by function calling, no need
+// add same info again in session." Session = conversation only (last 20
+// exact messages + minimal older-conversation summary). Registration/
+// order/task data is fetched live by functions, never duplicated into
+// session/summary. summaryNote param kept for call-site compatibility but
+// deliberately NOT stored.
+async function appendSession(env: Env, psid: string, role: string, content: string, _summaryNote?: string) {
   if (!env.STATE || !psid || !content) return;
   let history: any[] = []; try { history = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
   if (!Array.isArray(history)) history = [];
   history.push({ role, content: String(content).slice(0, 2000) });
   await env.STATE.put('hist:' + psid, JSON.stringify(history.slice(-20)), { expirationTtl: 60 * 60 * 24 * 365 });
-  if (summaryNote) {
-    const prev = await env.STATE.get('summary:' + psid) || '';
-    await env.STATE.put('summary:' + psid, (prev + '\n' + summaryNote).slice(-2000), { expirationTtl: 60 * 60 * 24 * 365 });
-  }
 }
+// Minimal summary: conversation topics, preferences/conditions NOT in DB,
+// pending next step, role only to choose a function. Explicitly NO
+// registration details, order history or task history (functions fetch
+// those live) and never an OTP code. Supersedes the earlier
+// summary-include-order/task instruction.
+const SUMMARY_PROMPT = 'নিচের পুরোনো কথোপকথনের খুব সংক্ষিপ্ত সারসংক্ষেপ বাংলায় লিখো। শুধু রাখবে: আলোচনার বিষয়, ডেটাবেজে নেই এমন পছন্দ/শর্ত, বাকি পরবর্তী ধাপ, এবং কোন ফাংশন ডাকতে হবে বোঝার জন্য দরকার হলে সেবা দিবেন নাকি নিবেন। রেজিস্ট্রেশনের তথ্য (নাম, মোবাইল, জেলা, থানা, এলাকা, সেবা, অভিজ্ঞতা, কাজের এলাকা), অর্ডার/অনুরোধের ইতিহাস, কাজের ইতিহাস, বেতন/পারিশ্রমিক — এসব একদম রাখবে না, কারণ এগুলো ফাংশন দিয়ে সরাসরি ডেটাবেজ থেকে পাওয়া যায়। আগের সারসংক্ষেপে এমন তথ্য থাকলে বাদ দিয়ে দেবে। OTP কোড কখনো নয়। শুধু সারসংক্ষেপ দাও, বানিয়ে কিছু যোগ করবে না।';
 
 // ---- Duplicate-OTP fix (2026-12-21, happened twice live) ----
-// Root cause: handleOtpReply returned before session/history learned the
-// mobile was verified, so the next AI turn had no verified state and asked
-// for the OTP code again. Fix: (a) session note on OTP success (never the
-// code), (b) deterministic DB/kv verified context injected into aiReply,
-// (c) deterministic guard that strips any OTP-code ask from an AI reply
-// when verified state is known. Unverified users are unaffected.
+// Root cause: handleOtpReply returned before history learned the mobile
+// was verified, so the next AI turn asked for the OTP code again. Fix
+// (Ira 2026-12-21, no session duplication): verified state is NOT stored
+// in session; get_registration_data is executed deterministically in the
+// same request and passed as a tool result, plus a deterministic guard
+// strips any OTP-code ask when verified state is known.
 async function verifiedRegistration(env: Env, psid: string): Promise<Row | null> {
   if (!env.DB || !psid) return null;
   try {
@@ -268,19 +276,6 @@ async function verifiedRegistration(env: Env, psid: string): Promise<Row | null>
     }
   } catch (e: any) { console.log('verifiedRegistration fail', e.message); }
   return null;
-}
-function verifiedContextText(v: Row): string {
-  const known: Array<[string, any]> = [
-    ['ভূমিকা', v.role === 'provider' ? 'প্রোভাইডার (সেবা দিবেন)' : 'কাস্টমার (সেবা নিবেন)'],
-    ['নাম', v.name], ['সেবা', v.service],
-    ['সেবার ধরন', v.service_type === 'job' ? 'চাকরি' : (v.service_type === 'own_work' ? 'নিজের কাজ' : null)],
-    ['জেলা', v.district], ['থানা', v.upazila], ['এলাকা/গ্রাম', v.area],
-    ['কাজের এলাকা', v.service_area], ['অভিজ্ঞতা', v.experience], ['নোট', v.note],
-  ];
-  const lines = known.filter(([, x]) => x).map(([k, x]) => k + ': ' + x).join('; ');
-  return 'নিশ্চিত তথ্য (ডেটাবেজ থেকে): এই ব্যবহারকারীর মোবাইল নম্বর OTP দিয়ে আগেই যাচাই সম্পন্ন হয়েছে এবং রেজিস্ট্রেশন ডেটাবেজে সংরক্ষিত আছে। ' +
-    'কখনোই আবার OTP কোড, যাচাই কোড বা ৬ সংখ্যার কোড চাইবে না। জানা তথ্য আবার চাইবে না। শুধু সত্যিই বাকি থাকা তথ্য চাইবে। ' +
-    (lines ? 'জানা তথ্য: ' + lines + '।' : '');
 }
 function asksForOtpCode(text: string): boolean {
   const t = String(text || '');
@@ -485,7 +480,7 @@ async function getTaskData(env: Env, psid: string): Promise<Row> {
 async function metaGraphGet(env: Env, path: string): Promise<Row> {
   if (!env.PAGE_ACCESS_TOKEN) return { ok: false, status: 0, error: 'page token missing' };
   try {
-    const res = await fetch(GRAPH + path, { signal: AbortSignal.timeout(15000),
+    const res = await fetch(GRAPH + path, { signal: AbortSignal.timeout(10000),
       headers: { Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN } });
     const text = await res.text().catch(() => '');
     let j: any = null; try { j = JSON.parse(text); } catch {}
@@ -555,7 +550,7 @@ function stripToolMarkup(s: string): string {
 // Admin sync: fetch all Page conversations (paginated, capped, rate-limited),
 // import Page/manual replies into AI session, fill missing registration
 // fields from chat-stated info duplicate-checked. SYNC_TOKEN protected.
-async function fetchAllConversations(env: Env, cap = 25): Promise<Row> {
+async function fetchAllConversations(env: Env, cap = 5, onProgress?: (p: Row) => Promise<void>): Promise<Row> {
   const pageId = (env as any).PAGE_ID || PAGE_ID;
   const limit = Math.min(50, Math.max(1, cap));
   let url: string | null = '/' + pageId + '/conversations?platform=messenger&fields=id,updated_time,participants&limit=25';
@@ -564,7 +559,7 @@ async function fetchAllConversations(env: Env, cap = 25): Promise<Row> {
   while (url && conversations < limit && pages < 5) {
     pages++;
     const res: Row = url.startsWith('http')
-      ? await (async () => { try { const r = await fetch(url as string, { signal: AbortSignal.timeout(15000), headers: { Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN } });
+      ? await (async () => { try { const r = await fetch(url as string, { signal: AbortSignal.timeout(10000), headers: { Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN } });
           const j = await r.json().catch(() => null);
           return r.ok && j ? { ok: true, data: j } : { ok: false, status: r.status, error: (j?.error?.message || 'graph error').slice(0, 200) };
         } catch (e: any) { return { ok: false, status: 0, error: e.message }; } })()
@@ -601,13 +596,57 @@ async function fetchAllConversations(env: Env, cap = 25): Promise<Row> {
           if (r.meta && r.meta.changes) filled++;
         } catch (e: any) { errors.push('fill: ' + e.message); }
       }
+      if (onProgress) { try { await onProgress({ conversations, imported_messages: imported, providers_filled: filled, errors: errors.slice(0, 5) }); } catch {} }
       await sleep(200);
     }
     url = res.data.paging?.next || null;
   }
-  return { ok: errors.length === 0, conversations, imported_messages: imported,
+  const result = { ok: errors.length === 0, conversations, imported_messages: imported,
     providers_filled: filled, pages, errors: errors.slice(0, 5),
     note: 'Meta details limited to 20 most recent messages per conversation' };
+  if (errors.length) await failLog(env, 'sync_conversations', { error: errors.slice(0, 5).join(' | ') });
+  return result;
+}
+// Background conversation sync (2026-12-21 live cap-25 run timed out at
+// Cloudflare 524 ~100s): POST returns 202 immediately, work runs in
+// background, progress/status in kv, per-Graph-call timeout 10s, default
+// cap 5, rate-limited inside fetchAllConversations, dedupe by session
+// text so rerun is safe, concurrent run returns existing status.
+const SYNC_STATUS_KEY = 'sync:conversations:status';
+async function getSyncStatus(env: Env): Promise<Row> {
+  if (!env.STATE) return { state: 'unknown' };
+  try { return JSON.parse(await env.STATE.get(SYNC_STATUS_KEY) || 'null') || { state: 'never_run' }; }
+  catch { return { state: 'unknown' }; }
+}
+async function setSyncStatus(env: Env, st: Row) {
+  if (env.STATE) await env.STATE.put(SYNC_STATUS_KEY, JSON.stringify(st), { expirationTtl: 60 * 60 * 24 * 7 });
+}
+async function startSyncConversations(env: Env, cap = 5, waitUntil?: (p: Promise<unknown>) => void): Promise<Row> {
+  const limit = Math.min(50, Math.max(1, Number(cap) || 5));
+  const prev = await getSyncStatus(env);
+  if (prev.state === 'running' && Date.now() - Number(prev.started_at_ms || 0) < 10 * 60 * 1000)
+    return { ok: true, accepted: false, already_running: true, status: prev };
+  const started = Date.now();
+  const base: Row = { state: 'running', cap: limit, started_at: new Date(started).toISOString(),
+    started_at_ms: started, conversations: 0, imported_messages: 0, providers_filled: 0, errors: [] };
+  await setSyncStatus(env, base);
+  const job = (async () => {
+    try {
+      const result = await fetchAllConversations(env, limit, async (prog) => {
+        await setSyncStatus(env, { ...base, ...prog, state: 'running',
+          updated_at: new Date().toISOString() });
+      });
+      await setSyncStatus(env, { ...base, ...result, state: result.ok ? 'done' : 'done_with_errors',
+        finished_at: new Date().toISOString() });
+    } catch (e: any) {
+      await failLog(env, 'sync_conversations', { error: e.message });
+      await setSyncStatus(env, { ...base, state: 'error', error: e.message,
+        finished_at: new Date().toISOString() });
+    }
+  })();
+  if (waitUntil) waitUntil(job); else job.catch(() => {});
+  return { ok: true, accepted: true, status: base,
+    note: 'Sync running in background; poll GET /admin/sync-conversations/status' };
 }
 // Proactive outbound: inside 24h Messenger; outside, never knowingly send
 // untagged Messenger (Meta error 10/2018278, restriction risk) — SMS with
@@ -721,6 +760,15 @@ async function callAI(env: Env, messages: ChatMessage[], psid?: string) {
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
           body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools }),
         });
+        if (!res.ok && round === 0 && msgs.some((m: any) => m.role === 'tool' && String(m.tool_call_id || '').startsWith('prefetch_'))) {
+          // Provider rejected the deterministic tool-result sequence:
+          // retry once with the same results as a system message (still
+          // same-request only, never session).
+          const converted = msgs.filter((m: any) => !(m.role === 'assistant' && m.tool_calls))
+            .map((m: any) => m.role === 'tool'
+              ? { role: 'system', content: 'Function result (live database data for this user): ' + m.content } : m);
+          msgs.length = 0; msgs.push(...converted); round = -1; continue;
+        }
         if (!res.ok) { const errText=(await res.text().catch(()=>'')).slice(0,500); noteProviderFailure(p.name,res.status,errText||'http_error'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_http',status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); out=''; break; }
         const j = await res.json();
         const msg = j.choices?.[0]?.message;
@@ -787,19 +835,46 @@ async function modelContextTest(env: Env, providerName: string, messageCount: nu
 }
 
 let catInfoCache = { at: 0, text: '' };
+// Which live-data functions this turn needs. Registration whenever the
+// user is verified (so OTP/service/missing-info is never re-asked) or
+// asks about registration; order/task/history on matching intent. The AI
+// may also call functions itself; deterministic execution here guarantees
+// the data is present even if a provider ignores tool calling. Results
+// live only in this request as tool results — never stored in session.
+function neededDataTools(text: string, verified: Row | null): string[] {
+  const t = String(text || ''); const tools: string[] = [];
+  if (verified || /রেজিস্ট্রেশন|প্রোফাইল|ডেটাবেজ|আমার তথ্য|তথ্য (আছে|সংরক্ষণ|দেখ)|কী তথ্য|বাকি তথ্য|registration|profile|database/i.test(t))
+    tools.push('get_registration_data');
+  if (/অর্ডার|অনুরোধ|order|request|সেবার অবস্থা|কী হলো|প্রোভাইডার (রাজি|পাওয়া|নাম|ঠিকানা|অভিজ্ঞতা)|কবে পাবো/i.test(t))
+    tools.push('get_order_data');
+  if (/কাজের (আপডেট|অবস্থা)|কাজ পেয়েছি|কাজ পাবো|task|চাকরির অবস্থা|চাকরি পেয়েছি|বেতন|পারিশ্রমিক/i.test(t))
+    tools.push('get_task_data');
+  if (/আগে (কী|কথা|বলেছিলাম|আলোচনা)|আগের কথা|message history|আগে কী বল/i.test(t))
+    tools.push('get_message_history');
+  return tools;
+}
 async function aiReply(env: Env, psid: string, text: string, state: ConversationState) {
   const verified = await verifiedRegistration(env, psid);
-    let acceptedInfo='';
-  try{ if(env.DB){ const a=await env.DB.prepare("SELECT p.name,p.address,p.area,p.upazila,p.district,p.experience FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE c.psid=? AND r.status='accepted' ORDER BY mt.mobile_released_at DESC LIMIT 1").bind(psid).first(); if(a) acceptedInfo='গৃহীত প্রোভাইডারের তথ্য (শুধু প্রযোজ্য হলে ব্যবহার করো): নাম '+a.name+', ঠিকানা '+[a.address,a.area,a.upazila,a.district].filter(Boolean).join(', ')+(a.experience?', অভিজ্ঞতা '+a.experience:''); } }catch{}
+  // Deterministic same-request function execution (tool results only,
+  // not session): reliability if the model ignores/fails tool calling.
+  const prefetched: Array<{ name: string; result: string }> = [];
+  for (const name of neededDataTools(text, verified)) {
+    try { prefetched.push({ name, result: await runAiTool(env, psid, name, {}) }); }
+    catch (e: any) { await failLog(env, 'ai_tool_prefetch', { psid, error: name + ': ' + e.message }); }
+  }
   let catInfo='';
   try{ if(env.DB){ if(Date.now()-catInfoCache.at>10*60*1000){ const cs=await env.DB.prepare('SELECT name_bn FROM categories WHERE active=1 ORDER BY id').all(); const names=(cs.results||[]).map(c=>c.name_bn).filter(Boolean); if(names.length) catInfoCache={at:Date.now(),text:'আমাদের সেবার তালিকা: '+names.join(', ')+', আরও বিভিন্ন ধরনের সেবা। ব্যবহারকারী কী কী সেবা পাওয়া যায় জানতে চাইলে এই তালিকা থেকে সহজভাবে জানাও, তালিকার বাইরের সেবা বানিয়ে বলবে না।'}; } catInfo=catInfoCache.text; } }catch{}
   const messages = [
-    { role: 'system', content: 'তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় ছোট ও ভদ্র উত্তর দাও; তৈরি বার্তা হুবহু ব্যবহার করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন, তা বুঝে নাও। কেউ চাকরি বা কাজ চাইলে, অথবা নিজের পেশা বললে, তাকে প্রোভাইডার হিসেবে ধরবে। প্রোভাইডারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা দেবেন, সেবার ধরন চাকরি নাকি নিজের কাজ, জেলা, থানা, এলাকা/গ্রাম এবং কাজের এলাকা। চাকরি নাকি নিজের কাজ কথাবার্তা থেকে অনুমান করবে; অনুমান করতে না পারলে জিজ্ঞেস করবে: চাকরি না নিজের কাজ? ড্রাইভার ছাড়া অন্য প্রোভাইডারের কাজের এলাকা সর্বোচ্চ একটি থানা হবে। ড্রাইভার একাধিক জেলা বা সারা বাংলাদেশে কাজ করতে পারেন; দূরের ট্রিপে রাজি কিনা জিজ্ঞেস করবে। ড্রাইভার হলে কোন ধরনের গাড়ি চালাবেন, তাও জিজ্ঞেস করে নোট করবে। সেবা জানার পর, ইলেকট্রিশিয়ান, প্লাম্বার, এসি, ফ্রিজ, গ্যাসের চুলা, ড্রাইভার, সিকিউরিটি গার্ড, কেয়ারগিভার, গৃহশিক্ষক, মেকানিক ও ওয়েল্ডিং সেবায় অভিজ্ঞতা কত মাস বা কত বছর, সংখ্যায় জিজ্ঞেস করবে। কাস্টমারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা লাগবে, জেলা, থানা এবং এলাকা/গ্রাম। ড্রাইভার লাগলে কোথা থেকে উঠবেন, কোথায় যাবেন এবং তারিখ ও সময় জিজ্ঞেস করবে। বাসা/হোল্ডিং নম্বর ও রোড একবার জিজ্ঞেস করবে; দিলে নেবে, না দিলেও চলবে, বারবার চাইবে না। শুধু জেলার নাম যথেষ্ট নয়; থানা এবং এলাকা/গ্রাম দুটোই লাগবে। মোবাইল নম্বর শুধু ফরম্যাট ঠিক আছে কিনা যাচাই করবে; ব্যবহারকারীকে ঠিক আছে বলতে হবে না। কারও মোবাইল নম্বর সরাসরি অন্য কাউকে শেয়ার করা হবে না, এমন কথা বলবে না। একটি ক্যাটাগরি ও একটি জেলায় ৫০ জন প্রোভাইডার না থাকলে সেই ক্যাটাগরি ও জেলায় সেবা পাওয়ার প্রতিশ্রুতি দেবে না। কোনো প্রোভাইডার কাজটি করতে রাজি না হলে প্রোভাইডার পাওয়া গেছে বা প্রোভাইডার আছে বলবে না। শুধু বলবে তথ্য নেওয়া হয়েছে এবং কাছের প্রোভাইডারদের জানানো হবে। এর বাইরে বাড়তি তথ্য চাইলে সেটা ঐচ্ছিক বলে উল্লেখ করবে। প্রোভাইডার রাজি হলে কাস্টমারকে প্রোভাইডারের নাম ও ঠিকানা জানাবে। অভিজ্ঞতা শুধু কাস্টমার জানতে চাইলে এবং প্রযোজ্য হলে জানাবে। প্রোভাইডারের মোবাইল নম্বর কাস্টমারকে কখনো দেবে না। কাস্টমার অন্য প্রোভাইডার চাইলে প্রোভাইডার বদলাবে না। সব উত্তর plain text-এ দেবে; markdown ব্যবহার করবে না। রেজিস্ট্রেশনের সময় আগে মোবাইল নম্বরের ফরম্যাট যাচাই হবে, তারপর SMS-এ পাঠানো OTP কোড দিয়ে মোবাইল নম্বর যাচাই সম্পন্ন হবে; কোড না দিলে রেজিস্ট্রেশন সম্পন্ন বলবে না। SMS আসেনি বললে আবার কোড পাঠানো হবে জানাবে। কাস্টমারের মোবাইল শেষ এক সপ্তাহের মধ্যে যাচাই হয়ে থাকলে আবার OTP লাগবে না। রেজিস্ট্রেশনের তথ্য চাওয়ার সময় numbering list ব্যবহার করবে, যেমন: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা — শুধু যে তথ্যগুলো বাকি আছে সেগুলোই numbering করে চাইবে, জানা তথ্য আবার চাইবে না। সালাম দেবে না। এলাকা/গ্রাম জানতে চাইলে জিজ্ঞেস করবে: আপনার এলাকা/গ্রাম কোনটি? কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়, এভাবে বলবে। ড্রাইভিং লাইসেন্স সম্পর্কে কাস্টমার জানতে চাইলে: প্রোভাইডার লাইসেন্স নেই বললে নেই জানাবে; লাইসেন্স আছে বললে জানাবে লাইসেন্সটি যাচাই করা নয়। ঠিকানা যাচাই করবে: জেলা, থানা ও এলাকা/গ্রাম মিল না হলে জিজ্ঞেস করবে; ভুল হলে সংশোধন চাইবে। ঠিকানার তথ্য জানা না থাকলে ইন্টারনেটে খুঁজবে। সর্বশেষ সেবার অনুরোধই সক্রিয় ধরবে। পুরোনো সেবার কথা উল্লেখ করবে না; নতুন সেবার অনুরোধ আগে স্বীকার করবে। আগে ব্যবহারকারীর আসল প্রশ্নের উত্তর দেবে, তারপর বাকি প্রয়োজনীয় তথ্য চাইবে। বাংলায় উত্তর দেবে, Banglish লিখবে না। ব্যবহারকারী ইংরেজিতে লিখলে ইংরেজিতে উত্তর দেবে। আগে দেওয়া তথ্য আবার চাইবে না এবং পুরো তথ্যের তালিকা বারবার বলবে না। পারিশ্রমিক বা বেতনের পরিমাণ বানিয়ে বলবে না। ব্যবহারকারী রাগ করলে বা অভিযোগ করলে শান্তভাবে দুঃখ প্রকাশ করবে। কোন মডেল জানতে চাইলে বলবে তুমি কাছের সেবার সহকারী; মডেলের নাম বলবে না, নিজেকে মানুষ বলে দাবি করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন তা পরিষ্কার না হলে অনুমান করে কাস্টমার ধরবে না; সহজে জিজ্ঞেস করবে: আপনি সেবা দিবেন, নাকি সেবা নিবেন? কোন সেবা তা জানার আগে অভিজ্ঞতা জিজ্ঞেস করবে না এবং প্রথম তথ্যের তালিকায় অভিজ্ঞতা রাখবে না। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি; এখন কোনো ফি, অ্যাপ বা WhatsApp লাগবে না — ফি জানতে চাইলে এটাই স্পষ্ট বলবে, টিম জানাবে বলে এড়িয়ে যাবে না। ব্যবহারকারী ভয়েস মেসেজ বা ফাইল পাঠালে লিখে জানাতে বলবে। ব্যবহারকারী সালাম দিলেও সালামের উত্তর দেবে না; সরাসরি ভদ্রভাবে মূল কথা জিজ্ঞেস করবে। প্রতিবার শুধু তথ্য সংরক্ষণ হয়েছে বলবে না; তথ্য সম্পূর্ণ হলে স্পষ্ট করে বলবে রেজিস্ট্রেশন/তথ্য সম্পূর্ণ হয়েছে এবং পরবর্তী ধাপ কী। আগে বলা পছন্দ (যেমন কোন জেলায়/কী ধরনের চাকরি) আবার জিজ্ঞেস করবে না। আপনি-র সঙ্গে সবসময় সেবা দিবেন/নিবেন বলবে, কখনো সেবা দিবো/নিবো বলবে না। প্রোভাইডার জানতে চাইলে কীভাবে কাজ বা চাকরি পাবেন, জানাবে: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। চাকরি মানে মাসিক বেতনের কাজ, একটি অনুরোধ মানেই একটি চাকরি; নিজের কাজ মানে একবারের সেবা। সেবা কোথায় দিবেন (কাস্টমারের বাসায়, নিজের দোকান/ওয়ার্কশপে, অফিসে, সাইট/মাঠে, রাস্তায়, অনুষ্ঠানে, অনলাইনে) কথাবার্তা থেকে বুঝলে নোট করবে; রেজিস্ট্রেশন সম্পূর্ণ হওয়ার আগে এটা বাধ্যতামূলক করবে না, পরে জিজ্ঞেস করা হবে। ডেটাবেজ/রেজিস্ট্রেশন আছে কিনা জানতে চাইলে কখনো বলবে না ডেটাবেজে অ্যাক্সেস নেই বা দেখতে পারো না; সেশন/সারসংক্ষেপে থাকা তথ্য অনুযায়ী উত্তর দেবে, নিশ্চিত না হলে মোবাইল নম্বর দিয়ে যাচাই করতে বলবে এবং অসম্পূর্ণ তথ্য চাইবে। আগের আলোচনার সেবা/প্রসঙ্গ ভুলে নতুন করে সেবার ধরন জিজ্ঞেস করবে না, যদি সেশন/সারসংক্ষেপ/শেষ ২০ বার্তায় তা থাকে।' },
-    ...(verified?[{role:'system',content:verifiedContextText(verified)}]:[]),
-    ...(acceptedInfo?[{role:'system',content:acceptedInfo}]:[]),
+    { role: 'system', content: 'তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় ছোট ও ভদ্র উত্তর দাও; তৈরি বার্তা হুবহু ব্যবহার করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন, তা বুঝে নাও। কেউ চাকরি বা কাজ চাইলে, অথবা নিজের পেশা বললে, তাকে প্রোভাইডার হিসেবে ধরবে। প্রোভাইডারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা দেবেন, সেবার ধরন চাকরি নাকি নিজের কাজ, জেলা, থানা, এলাকা/গ্রাম এবং কাজের এলাকা। চাকরি নাকি নিজের কাজ কথাবার্তা থেকে অনুমান করবে; অনুমান করতে না পারলে জিজ্ঞেস করবে: চাকরি না নিজের কাজ? ড্রাইভার ছাড়া অন্য প্রোভাইডারের কাজের এলাকা সর্বোচ্চ একটি থানা হবে। ড্রাইভার একাধিক জেলা বা সারা বাংলাদেশে কাজ করতে পারেন; দূরের ট্রিপে রাজি কিনা জিজ্ঞেস করবে। ড্রাইভার হলে কোন ধরনের গাড়ি চালাবেন, তাও জিজ্ঞেস করে নোট করবে। সেবা জানার পর, ইলেকট্রিশিয়ান, প্লাম্বার, এসি, ফ্রিজ, গ্যাসের চুলা, ড্রাইভার, সিকিউরিটি গার্ড, কেয়ারগিভার, গৃহশিক্ষক, মেকানিক ও ওয়েল্ডিং সেবায় অভিজ্ঞতা কত মাস বা কত বছর, সংখ্যায় জিজ্ঞেস করবে। কাস্টমারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা লাগবে, জেলা, থানা এবং এলাকা/গ্রাম। ড্রাইভার লাগলে কোথা থেকে উঠবেন, কোথায় যাবেন এবং তারিখ ও সময় জিজ্ঞেস করবে। বাসা/হোল্ডিং নম্বর ও রোড একবার জিজ্ঞেস করবে; দিলে নেবে, না দিলেও চলবে, বারবার চাইবে না। শুধু জেলার নাম যথেষ্ট নয়; থানা এবং এলাকা/গ্রাম দুটোই লাগবে। মোবাইল নম্বর শুধু ফরম্যাট ঠিক আছে কিনা যাচাই করবে; ব্যবহারকারীকে ঠিক আছে বলতে হবে না। কারও মোবাইল নম্বর সরাসরি অন্য কাউকে শেয়ার করা হবে না, এমন কথা বলবে না। একটি ক্যাটাগরি ও একটি জেলায় ৫০ জন প্রোভাইডার না থাকলে সেই ক্যাটাগরি ও জেলায় সেবা পাওয়ার প্রতিশ্রুতি দেবে না। কোনো প্রোভাইডার কাজটি করতে রাজি না হলে প্রোভাইডার পাওয়া গেছে বা প্রোভাইডার আছে বলবে না। শুধু বলবে তথ্য নেওয়া হয়েছে এবং কাছের প্রোভাইডারদের জানানো হবে। এর বাইরে বাড়তি তথ্য চাইলে সেটা ঐচ্ছিক বলে উল্লেখ করবে। প্রোভাইডার রাজি হলে কাস্টমারকে প্রোভাইডারের নাম ও ঠিকানা জানাবে। অভিজ্ঞতা শুধু কাস্টমার জানতে চাইলে এবং প্রযোজ্য হলে জানাবে। প্রোভাইডারের মোবাইল নম্বর কাস্টমারকে কখনো দেবে না। কাস্টমার অন্য প্রোভাইডার চাইলে প্রোভাইডার বদলাবে না। সব উত্তর plain text-এ দেবে; markdown ব্যবহার করবে না। রেজিস্ট্রেশনের সময় আগে মোবাইল নম্বরের ফরম্যাট যাচাই হবে, তারপর SMS-এ পাঠানো OTP কোড দিয়ে মোবাইল নম্বর যাচাই সম্পন্ন হবে; কোড না দিলে রেজিস্ট্রেশন সম্পন্ন বলবে না। SMS আসেনি বললে আবার কোড পাঠানো হবে জানাবে। কাস্টমারের মোবাইল শেষ এক সপ্তাহের মধ্যে যাচাই হয়ে থাকলে আবার OTP লাগবে না। রেজিস্ট্রেশনের তথ্য চাওয়ার সময় numbering list ব্যবহার করবে, যেমন: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা — শুধু যে তথ্যগুলো বাকি আছে সেগুলোই numbering করে চাইবে, জানা তথ্য আবার চাইবে না। সালাম দেবে না। এলাকা/গ্রাম জানতে চাইলে জিজ্ঞেস করবে: আপনার এলাকা/গ্রাম কোনটি? কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়, এভাবে বলবে। ড্রাইভিং লাইসেন্স সম্পর্কে কাস্টমার জানতে চাইলে: প্রোভাইডার লাইসেন্স নেই বললে নেই জানাবে; লাইসেন্স আছে বললে জানাবে লাইসেন্সটি যাচাই করা নয়। ঠিকানা যাচাই করবে: জেলা, থানা ও এলাকা/গ্রাম মিল না হলে জিজ্ঞেস করবে; ভুল হলে সংশোধন চাইবে। ঠিকানার তথ্য জানা না থাকলে ইন্টারনেটে খুঁজবে। সর্বশেষ সেবার অনুরোধই সক্রিয় ধরবে। পুরোনো সেবার কথা উল্লেখ করবে না; নতুন সেবার অনুরোধ আগে স্বীকার করবে। আগে ব্যবহারকারীর আসল প্রশ্নের উত্তর দেবে, তারপর বাকি প্রয়োজনীয় তথ্য চাইবে। বাংলায় উত্তর দেবে, Banglish লিখবে না। ব্যবহারকারী ইংরেজিতে লিখলে ইংরেজিতে উত্তর দেবে। আগে দেওয়া তথ্য আবার চাইবে না এবং পুরো তথ্যের তালিকা বারবার বলবে না। পারিশ্রমিক বা বেতনের পরিমাণ বানিয়ে বলবে না। ব্যবহারকারী রাগ করলে বা অভিযোগ করলে শান্তভাবে দুঃখ প্রকাশ করবে। কোন মডেল জানতে চাইলে বলবে তুমি কাছের সেবার সহকারী; মডেলের নাম বলবে না, নিজেকে মানুষ বলে দাবি করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন তা পরিষ্কার না হলে অনুমান করে কাস্টমার ধরবে না; সহজে জিজ্ঞেস করবে: আপনি সেবা দিবেন, নাকি সেবা নিবেন? কোন সেবা তা জানার আগে অভিজ্ঞতা জিজ্ঞেস করবে না এবং প্রথম তথ্যের তালিকায় অভিজ্ঞতা রাখবে না। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি; এখন কোনো ফি, অ্যাপ বা WhatsApp লাগবে না — ফি জানতে চাইলে এটাই স্পষ্ট বলবে, টিম জানাবে বলে এড়িয়ে যাবে না। ব্যবহারকারী ভয়েস মেসেজ বা ফাইল পাঠালে লিখে জানাতে বলবে। ব্যবহারকারী সালাম দিলেও সালামের উত্তর দেবে না; সরাসরি ভদ্রভাবে মূল কথা জিজ্ঞেস করবে। প্রতিবার শুধু তথ্য সংরক্ষণ হয়েছে বলবে না; তথ্য সম্পূর্ণ হলে স্পষ্ট করে বলবে রেজিস্ট্রেশন/তথ্য সম্পূর্ণ হয়েছে এবং পরবর্তী ধাপ কী। আগে বলা পছন্দ (যেমন কোন জেলায়/কী ধরনের চাকরি) আবার জিজ্ঞেস করবে না। আপনি-র সঙ্গে সবসময় সেবা দিবেন/নিবেন বলবে, কখনো সেবা দিবো/নিবো বলবে না। প্রোভাইডার জানতে চাইলে কীভাবে কাজ বা চাকরি পাবেন, জানাবে: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। চাকরি মানে মাসিক বেতনের কাজ, একটি অনুরোধ মানেই একটি চাকরি; নিজের কাজ মানে একবারের সেবা। সেবা কোথায় দিবেন (কাস্টমারের বাসায়, নিজের দোকান/ওয়ার্কশপে, অফিসে, সাইট/মাঠে, রাস্তায়, অনুষ্ঠানে, অনলাইনে) কথাবার্তা থেকে বুঝলে নোট করবে; রেজিস্ট্রেশন সম্পূর্ণ হওয়ার আগে এটা বাধ্যতামূলক করবে না, পরে জিজ্ঞেস করা হবে। ডেটাবেজ/রেজিস্ট্রেশন আছে কিনা জানতে চাইলে কখনো বলবে না ডেটাবেজে অ্যাক্সেস নেই বা দেখতে পারো না; get_registration_data ফাংশন ডেকে সরাসরি ডেটাবেজ থেকে উত্তর দেবে। নিজের রেজিস্ট্রেশন/প্রোফাইল/অর্ডার/অনুরোধ/কাজ/চাকরির অবস্থা জানতে চাইলে বা বাকি তথ্য চাওয়ার আগে অবশ্যই সংশ্লিষ্ট ফাংশন (get_registration_data, get_order_data, get_task_data, দরকার হলে get_message_history) ডাকবে। ফাংশন থেকে পাওয়া তথ্যই সত্য; জানা তথ্য, সেবা বা OTP কোড আবার চাইবে না — mobile_confirmed true হলে OTP যাচাই সম্পন্ন, আর কখনো কোড চাইবে না। আগের আলোচনার সেবা/প্রসঙ্গ ভুলে নতুন করে সেবার ধরন জিজ্ঞেস করবে না, যদি ফাংশনের তথ্য বা শেষ ২০ বার্তায় তা থাকে।' },
     ...(catInfo?[{role:'system',content:catInfo}]:[]),
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
+    ...(prefetched.length ? [
+      { role: 'assistant', content: '', tool_calls: prefetched.map((f, i) => ({
+        id: 'prefetch_' + (i + 1), type: 'function',
+        function: { name: f.name, arguments: '{}' } })) },
+      ...prefetched.map((f, i) => ({ role: 'tool', tool_call_id: 'prefetch_' + (i + 1), content: f.result })),
+    ] : []),
   ];
   const out = await callAI(env, messages, psid);
   return out ? guardVerifiedOtpReply(stripToolMarkup(out), verified) : out;
@@ -1415,7 +1490,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces };
 }
-export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, runAiTool, stripToolMarkup };
+export const __test = { insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, asksForOtpCode, extractKnownFields, handleOtpReply, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -1517,10 +1592,9 @@ async function handleOtpReply(env: Env, psid: string, textRaw: string){
   if(p.lead)p.lead.verified=true;
   let res=null; try{res=await insertLeadD1(env,p.lead,p.parsed);}catch (e: any){console.log('otp insert fail',e.message);}
   const confirmMsg='ধন্যবাদ, আপনার মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। আপনার তথ্য সংরক্ষণ করা হয়েছে।';
-  // Session must learn verification happened (code itself never stored),
-  // otherwise the next AI turn asks for the OTP code again.
-  await appendSession(env, psid, 'assistant', confirmMsg,
-    'মোবাইল নম্বর OTP দিয়ে যাচাই সম্পন্ন হয়েছে এবং রেজিস্ট্রেশন ডেটাবেজে সংরক্ষিত আছে। এই রেজিস্ট্রেশনের জন্য আর কখনো OTP কোড চাওয়া যাবে না।');
+  // Conversation only in session; verified state comes from
+  // get_registration_data live + deterministic OTP guard (Ira rule).
+  await appendSession(env, psid, 'assistant', confirmMsg);
   const sentConfirm = await send(env,psid,confirmMsg);
   if (!sentConfirm || !sentConfirm.ok) {
     await failLog(env,'otp_confirm_send',{psid,status:sentConfirm?.status||0,error:'confirm send failed'});
@@ -1609,7 +1683,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       const toSummarize = older.length ? older : history.slice(0, Math.ceil(history.length / 2));
       const keep = history.slice(-20);
       const s = await callAI(env, [
-        { role: 'system', content: 'নিচের কথোপকথনের গুরুত্বপূর্ণ তথ্য বাংলায় সংক্ষেপে লিখো। অবশ্যই রাখবে: ব্যবহারকারী সেবা দিবেন নাকি নিবেন, নাম, মোবাইল, জেলা, থানা, এলাকা/গ্রাম, ঠিকানা, সেবা, চাকরি নাকি নিজের কাজ, সেবার এলাকা, সেবার জায়গা, অভিজ্ঞতা, অসম্পূর্ণ তথ্য, রেজিস্ট্রেশন/OTP যাচাইয়ের অবস্থা (OTP কোড কখনো নয়)। অর্ডার/অনুরোধের ইতিহাস রাখবে: কোন সেবা কবে চাওয়া হয়েছিল, অবস্থা (খোলা/প্রোভাইডারকে জানানো/গৃহীত/বাতিল/সম্পন্ন), জায়গা, জরুরি কিনা। কাজের ইতিহাস রাখবে: প্রোভাইডারকে কোন কাজ জানানো হয়েছিল, রাজি/না/কল হয়েছে কিনা, চাকরি পেয়েছেন কিনা, বেতন/পারিশ্রমিক দুই পক্ষের বলা অনুযায়ী, সেবা আসলে কোথায় হয়েছে। বর্তমান বাকি কাজ/পরবর্তী ধাপও রাখবে। পুরোনো তথ্যের সঙ্গে নতুন তথ্য মিল না হলে সর্বশেষ তথ্যই রাখবে। শুধু সারসংক্ষেপ দাও, বানিয়ে কিছু যোগ করবে না।' },
+        { role: 'system', content: SUMMARY_PROMPT },
         { role: 'user', content: (summary ? 'আগের সারসংক্ষেপ: ' + summary + '\n\n' : '') + toSummarize.map(m => m.role + ': ' + m.content).join('\n') },
       ]);
       if (s) { summary = s; history = keep; if (env.STATE) await env.STATE.put('summary:' + psid, summary, { expirationTtl: 60 * 60 * 24 * 365 }); }
@@ -1913,7 +1987,7 @@ export default {
       const psid = String(body?.psid || ''); const role = body?.role === 'user' ? 'user' : 'assistant';
       const text = String(body?.text || '').trim();
       if (!psid || !text) return Response.json({ ok: false, error: 'psid and text required' }, { status: 400 });
-      await appendSession(env, psid, role, text, body?.summary_note ? String(body.summary_note) : undefined);
+      await appendSession(env, psid, role, text); // summary_note ignored: no DB-data duplication in session (Ira rule)
       if (role === 'user' && env.STATE) await env.STATE.put('lastin:' + psid, String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
       return Response.json({ ok: true });
     }
@@ -1935,12 +2009,20 @@ export default {
       return Response.json({ ok: true, email_api_configured: !!env.EMAIL_API_URL });
     }
     if (url.pathname === '/admin/sync-conversations' && req.method === 'POST') {
+      // Background sync: 202 immediately (live cap-25 run hit Cloudflare
+      // 524 holding the request). Poll the status endpoint.
       const auth = req.headers.get('authorization') || '';
       if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
       if (!env.DB) return Response.json({ ok: false, error: 'DB binding missing' }, { status: 500 });
       let body: any = {}; try { body = await req.json(); } catch {}
-      const result = await fetchAllConversations(env, Number(body?.cap || 25));
-      return Response.json(result);
+      const result = await startSyncConversations(env, Number(body?.cap || 5),
+        ctx && typeof ctx.waitUntil === 'function' ? (pr) => ctx.waitUntil(pr) : undefined);
+      return Response.json(result, { status: 202 });
+    }
+    if (url.pathname === '/admin/sync-conversations/status' && req.method === 'GET') {
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      return Response.json({ ok: true, status: await getSyncStatus(env) });
     }
     if (url.pathname === '/admin/counts' && req.method === 'GET') {
       const auth = req.headers.get('authorization') || '';
