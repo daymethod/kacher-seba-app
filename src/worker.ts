@@ -222,7 +222,7 @@ async function appendSession(env: Env, psid: string, role: string, content: stri
   let history: any[] = []; try { history = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
   if (!Array.isArray(history)) history = [];
   history.push({ role, content: String(content).slice(0, 2000) });
-  await env.STATE.put('hist:' + psid, JSON.stringify(history.slice(-10)), { expirationTtl: 60 * 60 * 24 * 365 });
+  await env.STATE.put('hist:' + psid, JSON.stringify(history.slice(-20)), { expirationTtl: 60 * 60 * 24 * 365 });
   if (summaryNote) {
     const prev = await env.STATE.get('summary:' + psid) || '';
     await env.STATE.put('summary:' + psid, (prev + '\n' + summaryNote).slice(-2000), { expirationTtl: 60 * 60 * 24 * 365 });
@@ -1062,16 +1062,18 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
     }
     history.push({ role: 'user', content: text });
     const chars = history.reduce((n, m) => n + (m.content || '').length, 0);
-    if (history.length > 10 || chars > 6000) {
+    // Ira 2026-12-21: keep last 20 messages. Summarize only messages
+    // falling out of the 20 (or very long history), keep last 20 verbatim.
+    if (history.length > 20 || chars > 20000) {
       const older = history.slice(0, Math.max(0, history.length - 20));
       const toSummarize = older.length ? older : history.slice(0, Math.ceil(history.length / 2));
-      const keep = older.length ? history.slice(-10) : history.slice(toSummarize.length);
+      const keep = history.slice(-20);
       const s = await callAI(env, [
-        { role: 'system', content: 'নিচের কথোপকথনের গুরুত্বপূর্ণ তথ্য বাংলায় সংক্ষেপে লিখো: ব্যবহারকারী সেবা দিবেন নাকি নিবেন, নাম, মোবাইল, জেলা, থানা, এলাকা, ঠিকানা, সেবা, সেবার এলাকা এবং অসম্পূর্ণ তথ্য। শুধু সারসংক্ষেপ দাও।' },
+        { role: 'system', content: 'নিচের কথোপকথনের গুরুত্বপূর্ণ তথ্য বাংলায় সংক্ষেপে লিখো। অবশ্যই রাখবে: ব্যবহারকারী সেবা দিবেন নাকি নিবেন, নাম, মোবাইল, জেলা, থানা, এলাকা/গ্রাম, ঠিকানা, সেবা, চাকরি নাকি নিজের কাজ, সেবার এলাকা, সেবার জায়গা, অভিজ্ঞতা, অসম্পূর্ণ তথ্য, রেজিস্ট্রেশন/OTP যাচাইয়ের অবস্থা (OTP কোড কখনো নয়)। অর্ডার/অনুরোধের ইতিহাস রাখবে: কোন সেবা কবে চাওয়া হয়েছিল, অবস্থা (খোলা/প্রোভাইডারকে জানানো/গৃহীত/বাতিল/সম্পন্ন), জায়গা, জরুরি কিনা। কাজের ইতিহাস রাখবে: প্রোভাইডারকে কোন কাজ জানানো হয়েছিল, রাজি/না/কল হয়েছে কিনা, চাকরি পেয়েছেন কিনা, বেতন/পারিশ্রমিক দুই পক্ষের বলা অনুযায়ী, সেবা আসলে কোথায় হয়েছে। বর্তমান বাকি কাজ/পরবর্তী ধাপও রাখবে। পুরোনো তথ্যের সঙ্গে নতুন তথ্য মিল না হলে সর্বশেষ তথ্যই রাখবে। শুধু সারসংক্ষেপ দাও, বানিয়ে কিছু যোগ করবে না।' },
         { role: 'user', content: (summary ? 'আগের সারসংক্ষেপ: ' + summary + '\n\n' : '') + toSummarize.map(m => m.role + ': ' + m.content).join('\n') },
       ]);
       if (s) { summary = s; history = keep; if (env.STATE) await env.STATE.put('summary:' + psid, summary, { expirationTtl: 60 * 60 * 24 * 365 }); }
-      else history = history.slice(-10);
+      else history = history.slice(-20);
     }
     session.turns = (session.turns || 0) + 1; session.lastActivity = now;
     // Strict waiting timer (Ira): if AI reply is not ready in 15 seconds,
@@ -1092,7 +1094,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string) {
     }
     reply = stripMarkdown(reply);
     if (!(waitingSent && reply === WAITING_MSG)) history.push({ role: 'assistant', content: reply });
-    history = history.slice(-10);
+    history = history.slice(-20);
     if (env.STATE) {
       await env.STATE.put('hist:' + psid, JSON.stringify(history), { expirationTtl: 60 * 60 * 24 * 365 });
       await env.STATE.put('session:' + psid, JSON.stringify(session), { expirationTtl: 60 * 60 * 24 * 365 });
@@ -1341,6 +1343,13 @@ export default {
         Math.min(500, Math.max(0, Number(body?.messages || 10))),
         Math.min(5000, Math.max(50, Number(body?.chars_per_message || 200))));
       return Response.json(result);
+    }
+
+    if (url.pathname === '/admin/test-model-error-email' && req.method === 'POST') {
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      await emailModelErrors(env, [{ provider: 'TEST', model: 'test-model', stage: 'test', status: 0, latency_ms: 0, error: 'Test model error email from কাছের সেবা app. No AI used.' }]);
+      return Response.json({ ok: true, email_api_configured: !!env.EMAIL_API_URL });
     }
     if (url.pathname === '/admin/counts' && req.method === 'GET') {
       const auth = req.headers.get('authorization') || '';
