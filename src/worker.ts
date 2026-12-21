@@ -2243,8 +2243,33 @@ footer{text-align:center;margin-top:26px;font-size:15px}footer a{color:#0f766e;f
 </main>
 </body>
 </html>`;
+// Storage retention (Ira 2026-12-21): keep storage from growing forever.
+// fail_logs 30 days, finished ai_retry 7 days, stale msg_queue 7 days.
+// Registration/order/match data is NEVER deleted here. Sessions keep the
+// 1-year kv TTL rule. Runs at most once/day (kv guard), cheap deletes.
+let lastRetentionCleanupAt = 0;
+async function cleanupRetention(env: Env) {
+  const now = Date.now();
+  if (now - lastRetentionCleanupAt < 24 * 60 * 60 * 1000) return;
+  try {
+    if (env.STATE) {
+      const last = Number(await env.STATE.get('cleanup:retention:last') || 0);
+      if (now - last < 24 * 60 * 60 * 1000) { lastRetentionCleanupAt = last; return; }
+    }
+  } catch {}
+  lastRetentionCleanupAt = now;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const day = 24 * 60 * 60 * 1000;
+  try {
+    const a = await env.DB.prepare('DELETE FROM fail_logs WHERE at < ?').bind(iso(now - 30 * day)).run();
+    const b = await env.DB.prepare("DELETE FROM ai_retry WHERE status IN ('done','expired','fallback') AND created_at < ?").bind(iso(now - 7 * day)).run();
+    const c = await env.DB.prepare('DELETE FROM msg_queue WHERE created_at < ?').bind(now - 7 * day).run().catch(() => null);
+    console.log('retention cleanup fail_logs', a?.meta?.changes ?? 0, 'ai_retry', b?.meta?.changes ?? 0, 'msg_queue', c?.meta?.changes ?? 0);
+    if (env.STATE) await env.STATE.put('cleanup:retention:last', String(now), { expirationTtl: 7 * 24 * 60 * 60 });
+  } catch (e: any) { console.log('retention cleanup fail', e && e.message); }
+}
 export default {
-  async scheduled(event: unknown, env: Env, ctx: ExecutionContextLike) { return ctx.waitUntil((async()=>{ await ensureFeatures(env); await processAiRetries(env); await gotJobFollowUp(env); await escalateStale(env); await callFollowUp(env); await drainQueue(env); })()); },
+  async scheduled(event: unknown, env: Env, ctx: ExecutionContextLike) { return ctx.waitUntil((async()=>{ await ensureFeatures(env); await cleanupRetention(env); await processAiRetries(env); await gotJobFollowUp(env); await escalateStale(env); await callFollowUp(env); await drainQueue(env); })()); },
   async fetch(req: Request, env: Env, ctx: ExecutionContextLike) {
     const url = new URL(req.url);
     if (url.pathname === '/health') return Response.json({ ok: true, service: 'kacher-seba-messenger' });
