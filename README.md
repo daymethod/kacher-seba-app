@@ -41,6 +41,7 @@ kv (session/history/OTP/verified state with TTL).
 - `APP_SECRET` — Meta app secret (webhook signature + OTP HMAC key)
 - `SUBQ_API_KEY`, `ENRAI_API_KEY` — AI providers (primary/fallback)
 - `SMS_API_KEY`, `SMS_SENDER_ID` — BulkSMSBD OTP
+- `OTP_ENABLED` — default on; set `false` only for Ira's temporary OTP-off experiment (registration completes with `mobile_confirmed=0`, `otp_bypass=1`; users are not told OTP is off)
 - `SYNC_TOKEN` — for /admin/counts, /admin/diag, /admin/import-sql,
   /admin/export-sql, /admin/notify-open
 - `PORT` — provided by FadeHost
@@ -53,8 +54,10 @@ POST events), `/admin/counts`, `/admin/diag`, `/admin/import-sql`,
 
 ## OTP
 HMAC-SHA256 keyed with APP_SECRET (else SYNC_TOKEN), constant-time compare,
-2-minute expiry, 5 attempts, resend after 1 minute, max 3 resends,
-single-use delete. Code/hash never logged.
+5-minute expiry, 5 attempts, resend after 1 minute, max 3 resends,
+single-use delete. Code/hash never logged. With `OTP_ENABLED=false`, no OTP
+SMS/code notice is sent and complete registrations insert as `otp_bypass=1`
+while `mobile_confirmed` remains 0.
 
 ## TypeScript
 Converted from server.mjs/worker.mjs 2026-12-20 at Ira's direction
