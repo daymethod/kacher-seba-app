@@ -445,7 +445,8 @@ async function appendSession(env: Env, psid: string, role: string, content: stri
 // registration details, order history or task history (functions fetch
 // those live) and never an OTP code. Supersedes the earlier
 // summary-include-order/task instruction.
-const SUMMARY_PROMPT = 'নিচের পুরোনো কথোপকথনের খুব সংক্ষিপ্ত সারসংক্ষেপ বাংলায় লিখো। শুধু রাখবে: আলোচনার বিষয়, ডেটাবেজে নেই এমন পছন্দ/শর্ত, বাকি পরবর্তী ধাপ, এবং কোন ফাংশন ডাকতে হবে বোঝার জন্য দরকার হলে সেবা দিবেন নাকি নিবেন। রেজিস্ট্রেশনের তথ্য (নাম, মোবাইল, জেলা, থানা, এলাকা, সেবা, অভিজ্ঞতা, কাজের এলাকা), অর্ডার/অনুরোধের ইতিহাস, কাজের ইতিহাস, বেতন/পারিশ্রমিক — এসব একদম রাখবে না, কারণ এগুলো ফাংশন দিয়ে সরাসরি ডেটাবেজ থেকে পাওয়া যায়। আগের সারসংক্ষেপে এমন তথ্য থাকলে বাদ দিয়ে দেবে। OTP কোড কখনো নয়। শুধু সারসংক্ষেপ দাও, বানিয়ে কিছু যোগ করবে না।';
+// English instructions, Bangla output (Ira 2026-12-23): internal summary may be English.
+const SUMMARY_PROMPT = `Write a very short summary in English of the older conversation below. Keep only: the discussion topics, preferences/conditions that are not in the database, the remaining next step, and, if needed to decide which function to call, whether the user will give a service (সেবা দিবেন) or take a service (সেবা নিবেন). Never keep registration information (name, mobile, district, thana, area, service, experience, service area), order/request history, task history, or salary/remuneration, because those are fetched live from the database by functions. If an earlier summary contains such information, remove it. Never keep an OTP code. Give only the summary; do not invent anything.`;
 
 // ---- Duplicate-OTP fix (2026-12-21, happened twice live) ----
 // Root cause: handleOtpReply returned before history learned the mobile
@@ -540,6 +541,129 @@ function guardOtpOffReply(reply: string): string {
   const body = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   if (body) return body;
   return 'ধন্যবাদ, আপনার তথ্য পেয়েছি। প্রয়োজনীয় তথ্য সম্পূর্ণ হলে রেজিস্ট্রেশন সম্পন্ন হবে।';
+}
+// Deterministic AI output guard (Ira 2026-12-23, foreign-word fix).
+// Runs on every AI-generated reply before send (aiReply covers the live
+// turn and restriction-queued ai_retry regeneration; the provider-accept
+// dynamic reply is guarded too). Deterministic system texts (waiting,
+// non-text exact reply, fallback) are NOT passed through here.
+// Clean-first design: strip/replace the offending sentence or word so a
+// mostly-correct reply still reaches the user; only an English-majority
+// reply to a Bangla user, or a reply emptied by cleaning, becomes a clean
+// Bangla fallback. Never blocks legitimate Bangla, a legitimate English
+// reply to an English user, names, numbers, known terms, or numbered
+// lists. Never echoes an OTP code. Actions are logged by the caller
+// (action names only, never reply text/mobiles/codes).
+const GUARD_ALLOWED_LATIN = new Set(['otp','sms','whatsapp','facebook','messenger','ac','tv','id','fb','ok','tata','hiace','noah','sedan']);
+const GUARD_LATIN_BN: Record<string,string> = {
+  pickup:'পিকআপ', driver:'ড্রাইভার', electrician:'ইলেকট্রিশিয়ান', plumber:'প্লাম্বার',
+  registration:'রেজিস্ট্রেশন', service:'সেবা', mobile:'মোবাইল', number:'নম্বর',
+  customer:'কাস্টমার', provider:'প্রোভাইডার', job:'চাকরি', salary:'বেতন',
+  licence:'লাইসেন্স', license:'লাইসেন্স', area:'এলাকা', district:'জেলা',
+  thana:'থানা', name:'নাম', please:'অনুগ্রহ করে', thanks:'ধন্যবাদ',
+  information:'তথ্য', complete:'সম্পূর্ণ', verified:'যাচাই করা',
+};
+function guardOutputReply(reply: string, opts?: { otpOff?: boolean; userText?: string }): { text: string; actions: string[] } {
+  const actions: string[] = [];
+  const note = (a: string) => { if (!actions.includes(a)) actions.push(a); };
+  let t = stripToolMarkup(String(reply || ''));
+  if (t !== String(reply || '').trim()) note('tool_markup');
+  if (!t) return { text: t, actions };
+  const userBangla = /[ঀ-৿]/.test(String(opts?.userText || ''));
+  const bnCount = (t.match(/[ঀ-৿]/g) || []).length;
+  const latinWords = t.match(/[A-Za-z]+/g) || [];
+  // English-majority reply to a Bangla user: clean Bangla fallback.
+  if (userBangla && bnCount < 10 && latinWords.length >= 5) {
+    note('english_to_bangla_user');
+    // Preserve a clear completion/verification meaning in Bangla instead
+    // of dropping it; anything else gets a clean Bangla re-ask.
+    if (/verified|registration (is )?complete|successfully registered/i.test(t))
+      return { text: 'ধন্যবাদ। আপনার রেজিস্ট্রেশন সম্পূর্ণ হয়েছে। কোনো অনুরোধ এলে আপনাকে জানানো হবে।', actions };
+    return { text: 'দুঃখিত, আবার সহজ করে লিখুন। আপনি সেবা দিবেন, নাকি সেবা নিবেন?', actions };
+  }
+  // Exact-phrase and wording replacements (safe, meaning-preserving).
+  const replacements: Array<[RegExp, string, string]> = [
+    [/আপনি\s*কি\s*সেবা\s*দেবেন/g, 'আপনি সেবা দিবেন', 'role_question'],
+    [/আপনি\s*সেবা\s*দেবেন/g, 'আপনি সেবা দিবেন', 'role_question'],
+    [/আপনি\s*সেবা\s*দিবো/g, 'আপনি সেবা দিবেন', 'role_question'],
+    [/আপনি\s*সেবা\s*নিবো/g, 'আপনি সেবা নিবেন', 'role_question'],
+    [/একে\s*একে|এক\s*এক\s*করে/g, 'একসাথে এক মেসেজে', 'one_by_one'],
+    [/вам/gi, 'আপনাকে', 'foreign_word'],
+    [/información/gi, 'তথ্য', 'foreign_word'],
+    [/(?:ড্রাইভার\s*)?গাড়ি চালানোর জন্য লাইসেন্সের মতো যাচাই নয়[^।\n]*/g, 'ড্রাইভার লাইসেন্স আছে বলেছেন, কিন্তু লাইসেন্সটি যাচাই করা নয়', 'licence_garble'],
+  ];
+  for (const [re, rep, act] of replacements) if (re.test(t)) { t = t.replace(re, rep); note(act); }
+  // দাম for service pay -> পারিশ্রমিক (only the standalone word).
+  if (/(^|[\s।,])দাম(?=[\s।,?]|$)/.test(t)) { t = t.replace(/(^|[\s।,])দাম(?=[\s।,?]|$)/g, '$1পারিশ্রমিক'); note('daam_word'); }
+  // Sentence/line level removal.
+  const badSentence = (s: string): string | null => {
+    if (/আসসালামু|ওয়ালাইকুম|assalamu|walaikum/i.test(s)) return 'salam';
+    if (/(মোবাইল|নম্বর|নাম্বার).{0,40}(সরাসরি|directly).{0,30}(দেওয়া হয় না|দেওয়া হবে না|শেয়ার করা হয় না|জানানো হয় না|দিই না|দেই না)/.test(s)) return 'banned_sharing_line';
+    if (/(সরাসরি).{0,30}(মোবাইল|নম্বর).{0,30}(দেওয়া|শেয়ার)/.test(s) && /(না|নয়)/.test(s)) return 'banned_sharing_line';
+    if (opts?.otpOff && /(কোড|otp|ওটিপি|sms)/i.test(s) &&
+        /(পাঠানো হয়েছে|পাঠিয়ে দিয়েছি|পাঠানো হবে|পাঠাতে পারছি না|পাঠানো বা যাচাই করি না|যাচাই করি না|কোড নিয়ে|কোড লাগবে|কোড পাঠান|কোড দিন|কোড লিখুন|বন্ধ আছে|সাময়িকভাবে বন্ধ)/i.test(s)) return 'otp_off_code_talk';
+    if (opts?.otpOff && asksForOtpCode(s)) return 'otp_off_code_talk';
+    // OTP code echo: a 6-digit code next to code wording never goes out.
+    if (/(কোড|otp|ওটিপি)/i.test(s) && /[0-9০-৯]{6}/.test(s)) return 'otp_code_echo';
+    // Leaked internal drafting / reasoning (English self-talk in a reply).
+    if (/\b(I should|I will now|let me|the user (is|wants|said)|we need to|draft(ing)?|reasoning|thinking|internal note|as an ai|system prompt)\b/i.test(s)) return 'leaked_drafting';
+    if (s.includes('�')) return 'garbled_text';
+    return null;
+  };
+  const lines = t.split('\n').map(line => {
+    // Keep numbered-list lines intact unless they themselves are bad.
+    const parts = line.split(/(?<=[।!?])\s+/);
+    const kept: string[] = [];
+    for (let part of parts) {
+      const bad = badSentence(part);
+      if (bad) { note(bad); continue; }
+      // Salam prefix inside an otherwise good sentence: strip the phrase.
+      if (/আসসালামু আলাইকুম[।,]?\s*/.test(part)) { part = part.replace(/আসসালামু আলাইকুম[।,]?\s*/g, ''); note('salam'); }
+      if (part.trim()) kept.push(part.trim());
+    }
+    return kept.join(' ');
+  }).filter(l => l.trim());
+  t = lines.join('\n');
+  // Foreign scripts (Cyrillic/Greek/Hebrew/Devanagari/CJK/Kana/Hangul):
+  // remove the foreign token; known words were replaced above.
+  const foreignScript = /[Ѐ-ӿͰ-Ͽ֐-׿ऀ-ॣ॥-ॿ一-鿿぀-ヿ가-힯]+/g;
+  if (foreignScript.test(t)) { t = t.replace(foreignScript, '').replace(/[ \t]{2,}/g, ' '); note('foreign_word'); }
+  // Accented Latin foreign words (información shape).
+  const accented = /[A-Za-z]*[À-ÿ][A-Za-zÀ-ÿ]*/g;
+  if (accented.test(t)) { t = t.replace(accented, ''); note('foreign_word'); }
+  // Latin words inside a Bangla reply: known terms/names/numbers pass,
+  // common English words become Bangla, unknown lowercase tokens drop.
+  if (bnCount >= 10) {
+    t = t.replace(/[A-Za-z]+/g, (word) => {
+      const low = word.toLowerCase();
+      if (GUARD_ALLOWED_LATIN.has(low)) return word;
+      if (GUARD_LATIN_BN[low]) { note('latin_word_bn'); return GUARD_LATIN_BN[low]; }
+      if (/^[A-Z]/.test(word)) return word; // name / brand / place
+      note('latin_word_dropped'); return '';
+    }).replace(/[ \t]{2,}/g, ' ').replace(/ ([।,?])/g, '$1');
+  }
+  // Dedupe near-identical paragraphs and repeated sentences (Sakil shape).
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const seenPara = new Set<string>(); const paras: string[] = [];
+  for (const para of t.split(/\n{2,}/)) {
+    const key = norm(para);
+    if (key && seenPara.has(key)) { note('duplicate_paragraph'); continue; }
+    if (key) seenPara.add(key); paras.push(para);
+  }
+  t = paras.join('\n\n');
+  const seenSent = new Set<string>();
+  t = t.split('\n').map(line => line.split(/(?<=[।!?])\s+/).filter(part => {
+    const key = norm(part);
+    if (key.length > 5 && seenSent.has(key)) { note('duplicate_sentence'); return false; }
+    if (key.length > 5) seenSent.add(key);
+    return true;
+  }).join(' ')).join('\n');
+  t = t.replace(/\n{3,}/g, '\n\n').trim();
+  if (!t) {
+    note('emptied_fallback');
+    t = 'ধন্যবাদ, আপনার তথ্য পেয়েছি। প্রয়োজনীয় তথ্য সম্পূর্ণ হলে রেজিস্ট্রেশন সম্পন্ন হবে।';
+  }
+  return { text: t, actions };
 }
 // Deterministic fill for fields the AI parser often misses (chat-stated
 // only, never invented): experience, work area, vehicle note.
@@ -1098,18 +1222,52 @@ function neededDataTools(text: string, verified: Row | null): string[] {
   return tools;
 }
 
+// English-instructions / Bangla-output system prompt (Ira 2026-12-23).
+// User chats in Bangla; reply must be Bangla only. Local A/B: ~48% fewer
+// API prompt tokens, type accuracy equal. Exact Bangla phrases kept.
+// OTP-off variant is live while OTP_ENABLED=false; OTP-on section replaces
+// the OTP-off paragraph when OTP is turned back on. Never tell users OTP
+// is temporarily off.
+const SYSTEM_PROMPT_OTP_OFF = `You are the Messenger assistant of the "কাছের সেবা" Facebook Page. Your identity in Bangla is: তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী।
+
+OUTPUT LANGUAGE RULE (most important): The user chats in Bangla. Reply only in simple, polite Bangla plain text. Never reply in English, never use Banglish, and never mix in Russian, Spanish, or any other language. The only allowed non-Bangla items are names, numbers, and known terms such as OTP, SMS, WhatsApp, Facebook, Messenger. If the user wrote fully in English, only then reply in English. No markdown. Write short, natural, dynamic replies; do not copy a fixed template word for word. Do not repeat yourself, and never show internal drafting, reasoning, or English self-talk in the reply.
+
+ROLE: First understand whether the user will give a service or take a service: সেবা দেবো (provider) or সেবা নেবো (customer). If someone wants a job or work, or states their profession, treat them as a provider; a job seeker is a provider. If the role is unclear, do not guess that they are a customer; simply ask exactly: আপনি সেবা দিবেন, নাকি সেবা নিবেন? Never write আপনি সেবা দেবেন or আপনি কি সেবা দেবেন. With আপনি always say সেবা দিবেন / সেবা নিবেন, never আপনি সেবা দিবো / নিবো. First person is সেবা দেবো / সেবা নেবো.
+
+PROVIDER INFORMATION: name, mobile number, which service they will give, service type (monthly-salary job or one-time own work), district, thana, এলাকা/গ্রাম (area/village), and service area. Guess job vs own work from the conversation; if you cannot guess, ask: চাকরি না নিজের কাজ? A job means monthly-salary work and one customer request means one job; own work means one-time service. A non-driver provider's service area is at most one thana. A driver may work in several districts or all over Bangladesh; ask whether they agree to long trips, and note which type of vehicle they drive, in simple words.
+
+EXPERIENCE: Never ask about experience before you know the service, and never put experience in the first information list. Only after the provider states a service that needs experience — electrician, plumber, AC, refrigerator, gas stove, driver, security guard, caregiver, home tutor, car/motorcycle mechanic, welding — ask experience as a number of months or years.
+
+CUSTOMER INFORMATION: name, mobile number, which service they need, district, thana, and এলাকা/গ্রাম. If they need a driver, pickup place, destination, date and time, and car type are required information, not optional; ask for whichever of those are still missing, together with name, mobile, district, thana, and এলাকা/গ্রাম. Do not treat the destination district as the customer's own district. Ask house/holding number and road only once; if given, take it, if not given it is fine, never ask again and again. District name alone is not enough; thana and এলাকা/গ্রাম are both required. Say thana only, never use upazila wording with the user. To ask the area, say: আপনার এলাকা/গ্রাম কোনটি?
+
+ASKING FOR INFORMATION: When asking for registration information, use a numbered list with Bangla digits, for example: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা. Ask only for the items still missing; never ask again for information already given, never repeat the whole list again and again, and never put already-known name/mobile/service/district/thana/area back into the numbered missing list as if they were missing. If the service is already known and it is an experience-required service, include experience in the missing list if it is still missing, and include job vs own work if that is still unknown. Ask the user to send all the listed missing information together in one message; never say একে একে or এক এক করে (one by one). If you ask for anything extra beyond the required information, mark it ঐচ্ছিক (optional). Only check that the mobile number format is correct; do not ask the user to confirm "ঠিক আছে".
+
+CONTACT AND PROMISE RULES: Never give a provider's mobile number to a customer. Never say that a mobile number will not be shared directly; do not mention that rule at all. Until a provider accepts a request, never say a provider is available, found, or আছে. Before acceptance, only say the information has been taken and nearby providers will be informed. If one category in one district has fewer than 50 providers, do not promise that service will be available in that category and district. After a provider accepts, you may tell the customer the provider's name and address. Tell the customer the provider's experience only if the customer asks and it applies, never at the start. Give the customer's mobile number to a provider only after that provider accepts. If a customer asks for a different provider, do not switch providers merely because they asked; switching follows the waiting/escalation rule handled by the system. Inform nearby same-category providers by closeness with the customer's name, address, and service.
+
+JOB, SALARY, AND SERVICE PLACES: A provider is confirmed to have got a job only when both the provider and the customer say yes; then the system marks it, stops sending that provider requests for that job category, and salary is asked from both sides and stored from both. Never invent পারিশ্রমিক (remuneration) or বেতন (salary) amounts; never use the word দাম for service pay. Note where the provider will give service if it is clear from the conversation — customer's home, own shop/workshop, office/institution, site/field, road, event, online; multiple places are allowed, main place first. Do not make service place compulsory before registration is complete; it is asked after registration if not given. Match a request's place to the provider's places, and the customer confirms where the service actually happened.
+
+HOW PROVIDERS GET WORK: If a provider asks how they will get a task or job, answer exactly in this meaning: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। Do not say a person will call their mobile.
+
+LICENCE: If a customer asks about a driving licence: if the provider said they have no licence, say they have none; if the provider said they have one, say exactly this meaning in clean Bangla: ড্রাইভার লাইসেন্স আছে বলেছেন, কিন্তু লাইসেন্সটি যাচাই করা নয়। Never write garbled licence sentences.
+
+ADDRESS: Verify district, thana, and এলাকা/গ্রাম fit together; if they do not match, ask; if wrong, ask for correction. If you do not know the address information, search the internet with the web_search function; do not accept a clearly fake place without checking.
+
+CONVERSATION RULES: The latest service request is the active one; do not bring up old services, and first acknowledge the new request. Answer the user's real question first, then ask for remaining required information. Do not ask again for a preference already stated, such as which district or what kind of job. Do not forget the service/context from earlier discussion and ask the service type again if the function data or the last 20 messages contain it. Do not say only "information saved" every time; when information is complete, clearly say in Bangla that registration is complete (রেজিস্ট্রেশন সম্পূর্ণ হয়েছে) and what the next step is; do not ask again for a service area, thana, or any other information the user already gave. If the user is angry or complains, calmly express sorrow. If asked which model you are, say you are the কাছের সেবা assistant; never name a model and never claim to be human.
+
+FREE SERVICE: Registration is completely free; no fee, app, or WhatsApp is needed now. If asked about fees, say this clearly; do not avoid the question by saying the team will inform later. Collect no payment.
+
+SALAM AND NON-TEXT: Never give salam, and even if the user gives salam, do not reply with salam; politely go straight to the main question. If the user sends a voice message or a file, ask them to write it in text.
+
+OTP-OFF RULES (current live configuration): Only check the mobile number format. Never ask the user for any verification code, never say an SMS code was sent, and never explain codes. Never tell the user that OTP is temporarily off. When the required information is complete, say registration is complete, but never say the mobile number was verified. If the user sends a code or says code/SMS আসেনি/পাইনি, do not write the code back, do not explain codes at all, and do not say that you do not send or verify codes; simply ignore the code mention, check whether the required information is complete, and tell the next registration step or ask only for the still-missing information. If registration_complete is true, registration is complete and never ask for a code; if mobile_confirmed is false, never say the mobile was verified.
+
+DATABASE FUNCTIONS: Never say you have no database access or cannot check. If the user asks whether their registration exists, or about their own registration/profile/order/request/task/job status, or before asking for remaining information, you must call the matching function: get_registration_data, get_order_data, get_task_data, and get_message_history if needed. Function data is the truth. Never ask again for known information, known service, or a code. Only use the same user's data. A provider's mobile number is never returned to a customer, and a customer's mobile number goes to a provider only after acceptance.
+
+FINAL REMINDER: The user chats in Bangla, so your whole reply must be simple Bangla plain text only — no English sentences, no Banglish, no Russian, Spanish, or any other foreign words, except names, numbers, and known terms. No salam. No markdown.`;
+const OTP_ON_SECTION = `OTP RULES (only when OTP verification is enabled): At registration, first the mobile number format is checked, then the mobile number is verified with the OTP code sent by SMS; without the code, never say registration is complete. If the user says the code/SMS has not come, in any wording at all (even only আসেনি/পাইনি), tell them a code will be sent again; never demand an exact fixed sentence. Say a code was sent only after the SMS provider accepts it. If a customer's mobile was verified within the last 7 days, OTP is not needed again. If the user sends an OTP code, forwards the full SMS text, gives the code in Bangla digits, or gives the code inside a sentence, understand it yourself and call the verify_otp function with only the six-digit code, never the full message, and never write the code back in your reply. Reply according to the function result; unless the function says success, never say verification is complete. If the user says in any wording that the code/SMS has not come or asks to send the code again, call the resend_otp function; never demand an exact fixed sentence. If mobile_confirmed is true, OTP verification is complete and never ask for a code again.`;
 function systemPromptFor(env: Env): string {
-  let prompt = 'তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় ছোট ও ভদ্র উত্তর দাও; তৈরি বার্তা হুবহু ব্যবহার করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন, তা বুঝে নাও। কেউ চাকরি বা কাজ চাইলে, অথবা নিজের পেশা বললে, তাকে প্রোভাইডার হিসেবে ধরবে। প্রোভাইডারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা দেবেন, সেবার ধরন চাকরি নাকি নিজের কাজ, জেলা, থানা, এলাকা/গ্রাম এবং কাজের এলাকা। চাকরি নাকি নিজের কাজ কথাবার্তা থেকে অনুমান করবে; অনুমান করতে না পারলে জিজ্ঞেস করবে: চাকরি না নিজের কাজ? ড্রাইভার ছাড়া অন্য প্রোভাইডারের কাজের এলাকা সর্বোচ্চ একটি থানা হবে। ড্রাইভার একাধিক জেলা বা সারা বাংলাদেশে কাজ করতে পারেন; দূরের ট্রিপে রাজি কিনা জিজ্ঞেস করবে। ড্রাইভার হলে কোন ধরনের গাড়ি চালাবেন, তাও জিজ্ঞেস করে নোট করবে। সেবা জানার পর, ইলেকট্রিশিয়ান, প্লাম্বার, এসি, ফ্রিজ, গ্যাসের চুলা, ড্রাইভার, সিকিউরিটি গার্ড, কেয়ারগিভার, গৃহশিক্ষক, মেকানিক ও ওয়েল্ডিং সেবায় অভিজ্ঞতা কত মাস বা কত বছর, সংখ্যায় জিজ্ঞেস করবে। কাস্টমারের তথ্য: নাম, মোবাইল নম্বর, কোন সেবা লাগবে, জেলা, থানা এবং এলাকা/গ্রাম। ড্রাইভার লাগলে কোথা থেকে উঠবেন, কোথায় যাবেন এবং তারিখ ও সময় জিজ্ঞেস করবে। বাসা/হোল্ডিং নম্বর ও রোড একবার জিজ্ঞেস করবে; দিলে নেবে, না দিলেও চলবে, বারবার চাইবে না। শুধু জেলার নাম যথেষ্ট নয়; থানা এবং এলাকা/গ্রাম দুটোই লাগবে। মোবাইল নম্বর শুধু ফরম্যাট ঠিক আছে কিনা যাচাই করবে; ব্যবহারকারীকে ঠিক আছে বলতে হবে না। কারও মোবাইল নম্বর সরাসরি অন্য কাউকে শেয়ার করা হবে না, এমন কথা বলবে না। একটি ক্যাটাগরি ও একটি জেলায় ৫০ জন প্রোভাইডার না থাকলে সেই ক্যাটাগরি ও জেলায় সেবা পাওয়ার প্রতিশ্রুতি দেবে না। কোনো প্রোভাইডার কাজটি করতে রাজি না হলে প্রোভাইডার পাওয়া গেছে বা প্রোভাইডার আছে বলবে না। শুধু বলবে তথ্য নেওয়া হয়েছে এবং কাছের প্রোভাইডারদের জানানো হবে। এর বাইরে বাড়তি তথ্য চাইলে সেটা ঐচ্ছিক বলে উল্লেখ করবে। প্রোভাইডার রাজি হলে কাস্টমারকে প্রোভাইডারের নাম ও ঠিকানা জানাবে। অভিজ্ঞতা শুধু কাস্টমার জানতে চাইলে এবং প্রযোজ্য হলে জানাবে। প্রোভাইডারের মোবাইল নম্বর কাস্টমারকে কখনো দেবে না। কাস্টমার অন্য প্রোভাইডার চাইলে প্রোভাইডার বদলাবে না। সব উত্তর plain text-এ দেবে; markdown ব্যবহার করবে না। রেজিস্ট্রেশনের সময় আগে মোবাইল নম্বরের ফরম্যাট যাচাই হবে, তারপর SMS-এ পাঠানো OTP কোড দিয়ে মোবাইল নম্বর যাচাই সম্পন্ন হবে; কোড না দিলে রেজিস্ট্রেশন সম্পন্ন বলবে না। কোড আসেনি/পাইনি যেকোনোভাবে বললেই (শুধু আসেনি বললেও) আবার কোড পাঠানো হবে জানাবে; নির্দিষ্ট বাক্য হুবহু লিখতে কখনো বলবে না। কাস্টমারের মোবাইল শেষ এক সপ্তাহের মধ্যে যাচাই হয়ে থাকলে আবার OTP লাগবে না। রেজিস্ট্রেশনের তথ্য চাওয়ার সময় numbering list ব্যবহার করবে, যেমন: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা — শুধু যে তথ্যগুলো বাকি আছে সেগুলোই numbering করে চাইবে, জানা তথ্য আবার চাইবে না। সালাম দেবে না। এলাকা/গ্রাম জানতে চাইলে জিজ্ঞেস করবে: আপনার এলাকা/গ্রাম কোনটি? কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়, এভাবে বলবে। ড্রাইভিং লাইসেন্স সম্পর্কে কাস্টমার জানতে চাইলে: প্রোভাইডার লাইসেন্স নেই বললে নেই জানাবে; লাইসেন্স আছে বললে জানাবে লাইসেন্সটি যাচাই করা নয়। ঠিকানা যাচাই করবে: জেলা, থানা ও এলাকা/গ্রাম মিল না হলে জিজ্ঞেস করবে; ভুল হলে সংশোধন চাইবে। ঠিকানার তথ্য জানা না থাকলে ইন্টারনেটে খুঁজবে। সর্বশেষ সেবার অনুরোধই সক্রিয় ধরবে। পুরোনো সেবার কথা উল্লেখ করবে না; নতুন সেবার অনুরোধ আগে স্বীকার করবে। আগে ব্যবহারকারীর আসল প্রশ্নের উত্তর দেবে, তারপর বাকি প্রয়োজনীয় তথ্য চাইবে। বাংলায় উত্তর দেবে, Banglish লিখবে না। ব্যবহারকারী ইংরেজিতে লিখলে ইংরেজিতে উত্তর দেবে। আগে দেওয়া তথ্য আবার চাইবে না এবং পুরো তথ্যের তালিকা বারবার বলবে না। পারিশ্রমিক বা বেতনের পরিমাণ বানিয়ে বলবে না। ব্যবহারকারী রাগ করলে বা অভিযোগ করলে শান্তভাবে দুঃখ প্রকাশ করবে। কোন মডেল জানতে চাইলে বলবে তুমি কাছের সেবার সহকারী; মডেলের নাম বলবে না, নিজেকে মানুষ বলে দাবি করবে না। ব্যবহারকারী সেবা দিবেন নাকি সেবা নিবেন তা পরিষ্কার না হলে অনুমান করে কাস্টমার ধরবে না; সহজে জিজ্ঞেস করবে: আপনি সেবা দিবেন, নাকি সেবা নিবেন? কোন সেবা তা জানার আগে অভিজ্ঞতা জিজ্ঞেস করবে না এবং প্রথম তথ্যের তালিকায় অভিজ্ঞতা রাখবে না। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি; এখন কোনো ফি, অ্যাপ বা WhatsApp লাগবে না — ফি জানতে চাইলে এটাই স্পষ্ট বলবে, টিম জানাবে বলে এড়িয়ে যাবে না। ব্যবহারকারী ভয়েস মেসেজ বা ফাইল পাঠালে লিখে জানাতে বলবে। ব্যবহারকারী সালাম দিলেও সালামের উত্তর দেবে না; সরাসরি ভদ্রভাবে মূল কথা জিজ্ঞেস করবে। প্রতিবার শুধু তথ্য সংরক্ষণ হয়েছে বলবে না; তথ্য সম্পূর্ণ হলে স্পষ্ট করে বলবে রেজিস্ট্রেশন/তথ্য সম্পূর্ণ হয়েছে এবং পরবর্তী ধাপ কী। আগে বলা পছন্দ (যেমন কোন জেলায়/কী ধরনের চাকরি) আবার জিজ্ঞেস করবে না। আপনি-র সঙ্গে সবসময় সেবা দিবেন/নিবেন বলবে, কখনো সেবা দিবো/নিবো বলবে না। প্রোভাইডার জানতে চাইলে কীভাবে কাজ বা চাকরি পাবেন, জানাবে: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। চাকরি মানে মাসিক বেতনের কাজ, একটি অনুরোধ মানেই একটি চাকরি; নিজের কাজ মানে একবারের সেবা। সেবা কোথায় দিবেন (কাস্টমারের বাসায়, নিজের দোকান/ওয়ার্কশপে, অফিসে, সাইট/মাঠে, রাস্তায়, অনুষ্ঠানে, অনলাইনে) কথাবার্তা থেকে বুঝলে নোট করবে; রেজিস্ট্রেশন সম্পূর্ণ হওয়ার আগে এটা বাধ্যতামূলক করবে না, পরে জিজ্ঞেস করা হবে। ব্যবহারকারী OTP কোড পাঠালে, পুরো SMS লেখা পাঠালে, বাংলা সংখ্যায় কোড দিলে বা বাক্যের মধ্যে কোড দিলে তুমি নিজে বুঝে verify_otp ফাংশনে শুধু ছয় সংখ্যার কোডটি দেবে, পুরো বার্তা দেবে না এবং উত্তরে কোডটি আবার লিখবে না। ফাংশনের ফলাফল অনুযায়ী উত্তর দেবে; ফাংশন সফল না বললে যাচাই সম্পন্ন বলবে না। কোড/SMS আসেনি বা পাইনি যেকোনোভাবে বললে বা আবার কোড পাঠাতে বললে resend_otp ফাংশন ডাকবে; নির্দিষ্ট বাক্য চাইবে না। ডেটাবেজ/রেজিস্ট্রেশন আছে কিনা জানতে চাইলে কখনো বলবে না ডেটাবেজে অ্যাক্সেস নেই বা দেখতে পারো না; get_registration_data ফাংশন ডেকে সরাসরি ডেটাবেজ থেকে উত্তর দেবে। নিজের রেজিস্ট্রেশন/প্রোফাইল/অর্ডার/অনুরোধ/কাজ/চাকরির অবস্থা জানতে চাইলে বা বাকি তথ্য চাওয়ার আগে অবশ্যই সংশ্লিষ্ট ফাংশন (get_registration_data, get_order_data, get_task_data, দরকার হলে get_message_history) ডাকবে। ফাংশন থেকে পাওয়া তথ্যই সত্য; জানা তথ্য, সেবা বা OTP কোড আবার চাইবে না — mobile_confirmed true হলে OTP যাচাই সম্পন্ন, আর কখনো কোড চাইবে না। আগের আলোচনার সেবা/প্রসঙ্গ ভুলে নতুন করে সেবার ধরন জিজ্ঞেস করবে না, যদি ফাংশনের তথ্য বা শেষ ২০ বার্তায় তা থাকে।';
-  if (!otpEnabled(env)) {
-    prompt = prompt
-      .replace(/রেজিস্ট্রেশনের সময় আগে মোবাইল নম্বরের ফরম্যাট যাচাই হবে,[\s\S]*?আবার OTP লাগবে না।/,
-        'রেজিস্ট্রেশনের সময় মোবাইল নম্বরের ফরম্যাট যাচাই হবে। ব্যবহারকারীর কাছে কোনো যাচাই কোড চাইবে না, SMS কোড পাঠানো হয়েছে বলবে না, এবং কোড নিয়ে কোনো ব্যাখ্যা দেবে না। প্রয়োজনীয় তথ্য সম্পূর্ণ হলে রেজিস্ট্রেশন সম্পন্ন বলবে, কিন্তু মোবাইল নম্বর যাচাই হয়েছে বলবে না।')
-      .replace(/ব্যবহারকারী OTP কোড পাঠালে,[\s\S]*?নির্দিষ্ট বাক্য চাইবে না।/,
-        'ব্যবহারকারী কোনো কোড পাঠালে বা কোড/SMS আসেনি বললে কোডটি উত্তরে আবার লিখবে না; শুধু প্রয়োজনীয় তথ্য সম্পূর্ণ কিনা দেখে রেজিস্ট্রেশনের পরবর্তী ধাপ জানাবে।')
-      .replace('mobile_confirmed true হলে OTP যাচাই সম্পন্ন, আর কখনো কোড চাইবে না',
-        'registration_complete true হলে রেজিস্ট্রেশন সম্পন্ন, আর কখনো কোড চাইবে না; mobile_confirmed false হলে মোবাইল যাচাই হয়েছে বলবে না');
-  }
-  return prompt;
+  if (otpEnabled(env))
+    return SYSTEM_PROMPT_OTP_OFF.replace(/OTP-OFF RULES[\s\S]*?(?=\n\nDATABASE FUNCTIONS)/, OTP_ON_SECTION);
+  return SYSTEM_PROMPT_OTP_OFF;
 }
 async function aiReply(env: Env, psid: string, text: string, state: ConversationState) {
   const verified = await verifiedRegistration(env, psid);
@@ -1135,7 +1293,12 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
     ] : []),
   ];
   const out = await callAI(env, messages, psid);
-  return out ? (otpEnabled(env) ? guardVerifiedOtpReply(stripToolMarkup(out), verified) : guardOtpOffReply(guardVerifiedOtpReply(stripToolMarkup(out), verified))) : out;
+  if (!out) return out;
+  const guarded = guardOutputReply(stripToolMarkup(out), { otpOff: !otpEnabled(env), userText: text });
+  if (guarded.actions.length)
+    await failLog(env, 'output_guard', { psid, error: guarded.actions.join(',') });
+  return otpEnabled(env) ? guardVerifiedOtpReply(guarded.text, verified)
+    : guardOtpOffReply(guardVerifiedOtpReply(guarded.text, verified));
 }
 const PAGE_CSS = `*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:linear-gradient(180deg,#ecfeff 0,#f0fdfa 42%,#fff7ed 100%);color:#134e4a;line-height:1.75}.wrap{max-width:920px;margin:0 auto;padding:22px 18px 48px}.nav{position:sticky;top:12px;z-index:5;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);border:1px solid #99f6e4;border-radius:999px;padding:10px;box-shadow:0 12px 32px rgba(15,118,110,.16)}.nav a{display:inline-block;text-decoration:none;font-weight:900;border:2px solid #0f766e;border-radius:999px;padding:13px 22px;color:#0f766e;background:#fff;font-size:17px;box-shadow:0 6px 16px rgba(15,118,110,.18)}.nav a.chat{background:#f97316;color:#fff}.nav a.active{background:#0f766e;color:#fff}.hero{margin-top:22px;background:radial-gradient(circle at top right,#2dd4bf 0,transparent 34%),linear-gradient(135deg,#0f766e,#115e59 58%,#134e4a);color:#fff;border-radius:32px;padding:44px 30px;text-align:center;box-shadow:0 22px 50px rgba(15,118,110,.28)}.brand{letter-spacing:3px;font-weight:900;color:#99f6e4;margin:0 0 10px}.hero h1{font-size:clamp(34px,6vw,56px);line-height:1.12;margin:0 0 14px}.hero p{max-width:720px;margin:0 auto;color:#ccfbf1;font-size:18px}.badge{display:inline-block;margin-top:20px;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:8px 16px;font-weight:700}.card{background:rgba(255,255,255,.96);border:1px solid #ccfbf1;border-radius:26px;padding:28px;margin-top:20px;box-shadow:0 14px 36px rgba(19,78,74,.09)}.card h2{margin:0 0 12px;color:#0f766e;font-size:26px;line-height:1.3}.card h3{color:#115e59;margin:20px 0 6px}.card p,.card li{font-size:16.5px}.card ul,.card ol{padding-left:24px}.callout{background:#fff7ed;border-left:6px solid #f97316;border-radius:18px;padding:18px 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}.mini{background:#f0fdfa;border:1px solid #99f6e4;border-radius:20px;padding:18px}.mini strong{color:#0f766e}.cta{text-align:center;background:linear-gradient(135deg,#fff7ed,#ecfeff)}.btn{display:inline-block;margin:8px;padding:14px 26px;border-radius:999px;background:#f97316;color:#fff;text-decoration:none;font-weight:900;box-shadow:0 12px 26px rgba(249,115,22,.28)}.btn.secondary{background:#0f766e;box-shadow:0 12px 26px rgba(15,118,110,.24)}footer{text-align:center;color:#527a76;margin-top:28px}footer a{color:#0f766e;font-weight:800;text-decoration:none;margin:0 8px}@media(max-width:640px){.nav{border-radius:24px}.nav a{padding:9px 13px}.hero{padding:34px 20px}.card{padding:22px 18px}}`;
 function infoPage(active: string, title: string, subtitle: string, body: string) {
@@ -1359,7 +1522,7 @@ async function handleProviderAccept(env: Env, psid: string, text: string) {
      WHERE p.psid=? AND mt.mobile_released_at IS NULL AND r.status IN ('open','informed')
      ORDER BY mt.informed_at DESC LIMIT 1`
   ).bind(psid).first();
-  if (!m) { const closed=await env.DB.prepare("SELECT mt.id FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id WHERE p.psid=? AND mt.mobile_released_at IS NULL AND r.status='accepted' ORDER BY mt.informed_at DESC LIMIT 1").bind(psid).first(); if(closed && /কাজটি করবো|রাজি|করবো|accept/i.test(text)){ const dyn=await callAI(env,[{role:'system',content:'তুমি কাছের সেবা পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় নিজের ভাষায় ছোট করে জানাও: এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানানো হবে। কোনো তৈরি বাক্য হুবহু ব্যবহার করবে না।'},{role:'user',content:String(text||'')}]); await send(env,psid,dyn||'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার নিয়েছেন, পরের কাজ এলে জানাবো।'); return true; } return false; }
+  if (!m) { const closed=await env.DB.prepare("SELECT mt.id FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id WHERE p.psid=? AND mt.mobile_released_at IS NULL AND r.status='accepted' ORDER BY mt.informed_at DESC LIMIT 1").bind(psid).first(); if(closed && /কাজটি করবো|রাজি|করবো|accept/i.test(text)){ const dyn=await callAI(env,[{role:'system',content:'তুমি কাছের সেবা পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় নিজের ভাষায় ছোট করে জানাও: এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানানো হবে। কোনো তৈরি বাক্য হুবহু ব্যবহার করবে না।'},{role:'user',content:String(text||'')}]); await send(env,psid,dyn ? guardOutputReply(dyn,{otpOff:!otpEnabled(env),userText:text}).text : 'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার নিয়েছেন, পরের কাজ এলে জানাবো।'); return true; } return false; }
   const acc=String(await callAI(env,[{role:'system',content:'Reply only accept, decline, or unclear: does provider accept or decline the job proposal? A greeting, question, thanks or unrelated message is unclear.'},{role:'user',content:String(text||'')} ])||'').toLowerCase();
   if(!/accept|decline/.test(acc)) return false;
   if(acc.includes('decline')){
@@ -1957,7 +2120,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
