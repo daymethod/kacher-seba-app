@@ -94,6 +94,15 @@ let senderActionCooldownUntil = 0;
 // (2018278/2534022) cool down only that psid. State persists in kv so a
 // restart does not resume hammering.
 let fbGlobalCooldownUntil = 0;
+// Hard restriction (2026-12-27 live: code 2022 subcode 1404078,
+// "temporarily restricted from messaging users until 23 January 2027
+// at 11:40"). Unlike 1893063's 30/60-min cooldown, this blocks ALL
+// Graph message sends until Facebook's stated end (or manual clear
+// via POST /admin/clear-fb-restriction). The app previously did not
+// recognise 2022, set no cooldown, and retried waiting sends every
+// few seconds (attempts 15-20 in Ira's log) burning API calls.
+let fbHardRestrictionUntil = 0;
+let fbHardRestrictionInfo: { code: number; subcode: number; until: number; at: number } | null = null;
 const fbPsidCooldownUntil = new Map<string, number>();
 let fbRestrictionLoaded = false;
 let fbRestrictionLoadPromise: Promise<void> | null = null;
@@ -127,8 +136,54 @@ function withFbGraphLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 let fbRestrictionEmailAt = 0;
 const FB_RESTRICT_BASE_MS = 30 * 60 * 1000;
+function isHardRestrictionError(code: number, subcode: number) {
+  return code === 2022 && subcode === 1404078;
+}
 function isRestrictionError(code: number, subcode: number) {
-  return (code === 10 && subcode === 1893063) || subcode === 2018278 || subcode === 2534022;
+  return (code === 10 && subcode === 1893063) || subcode === 2018278 || subcode === 2534022
+    || isHardRestrictionError(code, subcode);
+}
+// Parse "until 23 January 2027 at 11:40" (also "until January 23, 2027
+// at 11:40") from Facebook's message. Facebook states no timezone;
+// interpret as Asia/Dhaka (UTC+6, Page audience). If it was really
+// UTC we resume at most 6h early, make ONE gated attempt, get 2022
+// again and re-arm the hard stop -- never a retry burst.
+function parseFbRestrictionUntil(message: string): number {
+  const months: Record<string, number> = { january: 0, february: 1, march: 2, april: 3, may: 4,
+    june: 5, july: 6, august: 7, september: 8, october: 9, november: 10, december: 11 };
+  const m = String(message || '');
+  let day = 0, mon = -1, year = 0, hh = 0, mm = 0;
+  let x = m.match(/until\s+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})(?:\s+at\s+(\d{1,2}):(\d{2}))?/i);
+  if (x) { day = +x[1]; mon = months[x[2].toLowerCase()] ?? -1; year = +x[3]; hh = +(x[4] || 0); mm = +(x[5] || 0); }
+  else {
+    x = m.match(/until\s+([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})(?:\s+at\s+(\d{1,2}):(\d{2}))?/i);
+    if (x) { mon = months[x[1].toLowerCase()] ?? -1; day = +x[2]; year = +x[3]; hh = +(x[4] || 0); mm = +(x[5] || 0); }
+  }
+  if (!day || mon < 0 || !year) return 0;
+  const t = Date.UTC(year, mon, day, hh - 6, mm); // Asia/Dhaka = UTC+6
+  return Number.isFinite(t) ? t : 0;
+}
+function fbRestrictionState() {
+  const until = fbCooldownUntil();
+  return { restricted: Date.now() < until, hard: Date.now() < fbHardRestrictionUntil,
+    code: fbHardRestrictionInfo?.code || null, subcode: fbHardRestrictionInfo?.subcode || null,
+    until_ms: until || null, until_iso: until ? new Date(until).toISOString() : null };
+}
+async function clearFbRestriction(env: Env) {
+  fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null;
+  fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0;
+  if (env.STATE) { try { await env.STATE.delete('fb:restrict:global'); } catch {} }
+  return fbRestrictionState();
+}
+// Hard stop: kill every typing refresh and waiting sequence NOW, so
+// no timer can fire another Graph attempt. Queued replies live in
+// ai_retry with next_at = restriction end; handlers queue their turn.
+function stopAllTypingAndWaiting() {
+  for (const psid of [...typingGuards.keys()]) stopTypingGuard(psid);
+  for (const guard of waitingGuards.values()) {
+    guard.stopped = true; guard.stoppedReason = 'restricted'; guard.awaitingRetry = false;
+    if (guard.timer) clearTimeout(guard.timer);
+  }
 }
 function isWindowError(subcode: number) { return subcode === 2018278 || subcode === 2534022; }
 async function loadFbRestriction(env: Env) {
@@ -140,7 +195,13 @@ async function loadFbRestriction(env: Env) {
       if (env.STATE) {
         try {
           const g = JSON.parse(await env.STATE.get('fb:restrict:global') || 'null');
-          if (g && Number(g.until) > Date.now()) fbGlobalCooldownUntil = Math.max(fbGlobalCooldownUntil, Number(g.until));
+          if (g && Number(g.until) > Date.now()) {
+            fbGlobalCooldownUntil = Math.max(fbGlobalCooldownUntil, Number(g.until));
+            if (g.hard) { fbHardRestrictionUntil = Math.max(fbHardRestrictionUntil, Number(g.until));
+              fbHardRestrictionInfo = { code: Number(g.code) || 2022, subcode: Number(g.subcode) || 1404078,
+                until: fbHardRestrictionUntil, at: Number(g.at) || 0 };
+              senderActionCooldownUntil = Math.max(senderActionCooldownUntil, fbHardRestrictionUntil); }
+          }
         } catch {}
       }
       fbRestrictionLoaded = true;
@@ -149,15 +210,38 @@ async function loadFbRestriction(env: Env) {
   await fbRestrictionLoadPromise;
 }
 function fbCooldownUntil(psid?: string) {
-  return Math.max(fbGlobalCooldownUntil, psid ? (fbPsidCooldownUntil.get(psid) || 0) : 0);
+  return Math.max(fbGlobalCooldownUntil, fbHardRestrictionUntil,
+    psid ? (fbPsidCooldownUntil.get(psid) || 0) : 0);
 }
 function isSendRestricted(psid?: string) { return Date.now() < fbCooldownUntil(psid); }
-async function noteFbRestriction(env: Env, psid: string, code: number, subcode: number, stage: string) {
+async function noteFbRestriction(env: Env, psid: string, code: number, subcode: number, stage: string, hardUntilMs = 0) {
   const now = Date.now();
   // IMMEDIATE in-memory flag, synchronously before ANY await (kv strikes
   // read/write, failLog, email). Live leak 15:01 UTC: flag was set only
   // after kv awaits, so a concurrent waiting send passed the gate and
   // hit Facebook again after restriction was already detected.
+  const hard = isHardRestrictionError(code, subcode);
+  if (hard) {
+    // No stated end (unparseable): hold 30 days or until manual clear,
+    // never fall back to 30-min retry cycles against a hard block.
+    const until = hardUntilMs > now ? hardUntilMs : now + 30 * 24 * 60 * 60 * 1000;
+    fbHardRestrictionUntil = Math.max(fbHardRestrictionUntil, until);
+    fbHardRestrictionInfo = { code, subcode, until: fbHardRestrictionUntil, at: now };
+    fbGlobalCooldownUntil = Math.max(fbGlobalCooldownUntil, fbHardRestrictionUntil);
+    senderActionCooldownUntil = Math.max(senderActionCooldownUntil, fbHardRestrictionUntil);
+    stopAllTypingAndWaiting();
+    if (env.STATE) { try { await env.STATE.put('fb:restrict:global',
+      JSON.stringify({ until: fbHardRestrictionUntil, code, subcode, at: now, hard: true }),
+      { expirationTtl: Math.min(400 * 24 * 60 * 60,
+          Math.ceil((fbHardRestrictionUntil - now) / 1000) + 24 * 60 * 60) }); } catch {} }
+    await failLog(env, 'fb_restricted', { psid, status: 400,
+      error: 'code ' + code + ' subcode ' + subcode + ' stage ' + stage +
+        ' hard_until ' + new Date(fbHardRestrictionUntil).toISOString() });
+    await emailRestrictionAlert(env, { code, subcode, stage, hard: true,
+      untilIso: new Date(fbHardRestrictionUntil).toISOString(),
+      cooldownMin: Math.round((fbHardRestrictionUntil - now) / 60000), strikes: 1 });
+    return fbHardRestrictionUntil;
+  }
   const provisionalUntil = now + FB_RESTRICT_BASE_MS;
   if (isWindowError(subcode) && psid) {
     fbPsidCooldownUntil.set(psid, Math.max(fbPsidCooldownUntil.get(psid) || 0, provisionalUntil));
@@ -210,7 +294,8 @@ async function emailRestrictionAlert(env: Env, d: Row) {
     'Error: code ' + d.code + ' subcode ' + d.subcode + ' at stage ' + d.stage,
     'Impact: Messenger replies/waiting messages cannot be sent until the restriction lifts.',
     'Auto-fix already applied: all immediate Messenger retries stopped, typing/mark_seen paused,',
-    'send cooldown ' + d.cooldownMin + ' minutes (strike ' + d.strikes + '), replies queued in ai_retry',
+    d.hard ? 'HARD restriction until ' + d.untilIso + ' (or manual clear); zero Graph message sends until then, replies queued in ai_retry'
+      : 'send cooldown ' + d.cooldownMin + ' minutes (strike ' + d.strikes + '), replies queued in ai_retry',
     'for after the cooldown, SMS fallback for important registration/OTP/order replies when a mobile is known.',
     'What Ira needs to do: nothing now. If it repeats after the cooldown, check Page quality /',
     'Business Suite for a messaging restriction notice.',
@@ -220,7 +305,7 @@ async function emailRestrictionAlert(env: Env, d: Row) {
     const res = await fetch(env.EMAIL_API_URL, { method: 'POST', signal: AbortSignal.timeout(15000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ to: '000romjanali@gmail.com',
-        subject: '[কাছের সেবা] Problem: Messenger sending restricted (1893063)',
+        subject: '[কাছের সেবা] Problem: Messenger sending restricted (' + d.code + '/' + d.subcode + ')',
         body, secret: env.EMAIL_API_KEY || '' }) });
     console.log('restriction alert email', res.status);
     return res.ok;
@@ -255,16 +340,22 @@ function logFbCall(kind: string, res: Response, started: number) {
 async function noteFbError(kind: string, res: Response, env?: Env, psid?: string) {
   const body = await res.text().catch(() => '');
   console.log(kind + ' error', res.status, body.slice(0, 500));
-  let code = 0; let subcode = 0;
-  try { const e = JSON.parse(body)?.error || {}; code = e.code || 0; subcode = e.error_subcode || 0; } catch {}
+  let code = 0; let subcode = 0; let message = '';
+  try { const e = JSON.parse(body)?.error || {}; code = e.code || 0; subcode = e.error_subcode || 0; message = e.message || ''; } catch {}
   if (env && isRestrictionError(code, subcode)) {
-    const until = await noteFbRestriction(env, psid || '', code, subcode, kind);
+    const until = await noteFbRestriction(env, psid || '', code, subcode, kind,
+      isHardRestrictionError(code, subcode) ? parseFbRestrictionUntil(message) : 0);
     return { code, subcode, restricted: true, cooldownUntil: until };
   }
   // 10 = permission/restriction, 32/613/80001 = rate limit: stop spending
   // budget on sender actions for a while; real message sends still try once.
   if ([10, 32, 190, 613, 80001].includes(code)) senderActionCooldownUntil = Date.now() + 15 * 60 * 1000;
   return { code, subcode, restricted: false, cooldownUntil: 0 };
+}
+function gatedSendResult(psid: string) {
+  const hard = Date.now() < fbHardRestrictionUntil;
+  return { ok: false, status: 400, code: hard ? 2022 : 10, subcode: hard ? 1404078 : 1893063,
+    restricted: true, hard, cooldownUntil: fbCooldownUntil(psid) };
 }
 async function send(env: Env, psid: string, text: string) {
   // Serialized: gate is re-checked inside the lock, so a concurrent
@@ -275,7 +366,7 @@ async function sendLocked(env: Env, psid: string, text: string) {
   await loadFbRestriction(env);
   if (isSendRestricted(psid)) {
     // Restricted: do NOT call Facebook at all (retrying worsens it).
-    return { ok: false, status: 400, code: 10, subcode: 1893063, restricted: true, cooldownUntil: fbCooldownUntil(psid) };
+    return gatedSendResult(psid);
   }
   // Messenger text limit is 2000 chars; chunk long AI replies.
   const chunks = [];
@@ -285,11 +376,11 @@ async function sendLocked(env: Env, psid: string, text: string) {
   let last: { ok: boolean; status: number; code?: number; subcode?: number; restricted?: boolean; cooldownUntil?: number; clone?: () => Response } = { ok: false, status: 0 };
   for (const chunk of chunks) {
     if (isSendRestricted(psid)) {
-      return { ok: false, status: 400, code: 10, subcode: 1893063, restricted: true, cooldownUntil: fbCooldownUntil(psid) };
+      return gatedSendResult(psid);
     }
     await paceOutbound(env);
     if (isSendRestricted(psid)) {
-      return { ok: false, status: 400, code: 10, subcode: 1893063, restricted: true, cooldownUntil: fbCooldownUntil(psid) };
+      return gatedSendResult(psid);
     }
     lastGraphMessageAt = Date.now();
     const started = Date.now();
@@ -1925,6 +2016,14 @@ async function scheduleAiRetry(env: Env, psid: string, text: string, opts?: { ne
 async function processAiRetries(env: Env, nowMs = Date.now()) {
   if (!env.DB) return 0;
   await ensureFeatures(env);
+  await loadFbRestriction(env);
+  if (nowMs < fbHardRestrictionUntil) {
+    // Hard restriction: push every pending retry to the restriction
+    // end in ONE update; zero Graph calls, no per-run send attempts.
+    await env.DB.prepare("UPDATE ai_retry SET next_at=? WHERE status='pending' AND next_at<?")
+      .bind(fbHardRestrictionUntil, fbHardRestrictionUntil).run();
+    return 0;
+  }
   const dueRows = (await env.DB.prepare("SELECT * FROM ai_retry WHERE status='pending' AND next_at<=? ORDER BY id LIMIT 20")
     .bind(nowMs).all()).results || [];
   // Ira 2026-12-21: one reply for ALL queued messages per user. Legacy
@@ -2215,11 +2314,12 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
-  __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
+  __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
+    fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
-  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
+  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -2639,6 +2739,17 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
         }
         return;
       }
+    }
+    if (isSendRestricted(psid)) {
+      // Restricted (incl. hard 2022): do not burn AI or Graph calls.
+      // Queue ONE merged ai_retry for restriction end + SMS fallback.
+      guard.stopped = true; guard.stoppedReason = 'restricted'; guard.awaitingRetry = false;
+      if (guard.timer) clearTimeout(guard.timer);
+      stopTypingGuard(psid);
+      try { await scheduleAiRetry(env, psid, text, { nextAt: fbCooldownUntil(psid), turnKey: turn }); }
+      catch (e: any) { await failLog(env, 'ai_retry_schedule', { psid, error: e.message }); }
+      try { await maybeSmsFallback(env, psid, text); } catch {}
+      return;
     }
     const now = Date.now();
     let session = null; let history = []; let summary = '';
@@ -3117,7 +3228,9 @@ export default {
   async scheduled(event: unknown, env: Env, ctx: ExecutionContextLike) { return ctx.waitUntil((async()=>{ await ensureFeatures(env); await cleanupRetention(env); await processAiRetries(env); await gotJobFollowUp(env); await escalateStale(env); await callFollowUp(env); await drainQueue(env); })()); },
   async fetch(req: Request, env: Env, ctx: ExecutionContextLike) {
     const url = new URL(req.url);
-    if (url.pathname === '/health') return Response.json({ ok: true, service: 'kacher-seba-messenger' });
+    if (url.pathname === '/health') { await loadFbRestriction(env);
+      return Response.json({ ok: true, service: 'kacher-seba-messenger', otp_enabled: otpEnabled(env),
+        fb_restriction: fbRestrictionState() }); }
 
     if (url.pathname === '/admin/messenger-profile' && (req.method === 'POST' || req.method === 'GET')) {
       // Messenger persistent menu beside chat input + greeting + ice
@@ -3154,6 +3267,12 @@ export default {
       const r = await fetch(profileUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const out: any = await r.json().catch(() => null);
       return Response.json({ ok: r.ok && !!(out && out.result === 'success'), status: r.status, result: out && out.result, error: out && out.error ? { message: out.error.message, code: out.error.code, subcode: out.error.error_subcode } : null });
+    }
+    if (url.pathname === '/admin/clear-fb-restriction' && req.method === 'POST') {
+      // Manual clear after Ira confirms identity / Facebook lifts it.
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      return Response.json({ ok: true, fb_restriction: await clearFbRestriction(env) });
     }
     if (url.pathname === '/admin/cleanup-otp' && req.method === 'POST') {
       const auth = req.headers.get('authorization') || '';
@@ -3231,7 +3350,8 @@ export default {
       await ensureFeatures(env);
       const one = async (sql: string) => { const r = await env.DB.prepare(sql).first(); return r ? Object.values(r)[0] : 0; };
       const cells = await env.DB.prepare('SELECT category_id,district,provider_count,filled FROM category_district_counts ORDER BY provider_count DESC').all();
-      return Response.json({ ok: true, otp_enabled: otpEnabled(env),
+      await loadFbRestriction(env);
+      return Response.json({ ok: true, otp_enabled: otpEnabled(env), fb_restriction: fbRestrictionState(),
         providers: await one('SELECT COUNT(*) FROM providers'),
         providers_otp_bypass: await one('SELECT COUNT(*) FROM providers WHERE COALESCE(otp_bypass,0)=1'),
         customers: await one('SELECT COUNT(*) FROM customers'),
