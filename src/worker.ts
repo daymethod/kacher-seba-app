@@ -118,6 +118,11 @@ async function telegramApi(env: Env, method: string, payload: Row): Promise<Row>
     return { ok: false, status: 0, error: sanitizeTgError(env, e.name + ': ' + e.message) };
   }
 }
+// Ira 2026-12-27 live test: role buttons stayed after সেবা দেবো/নেবো.
+// /start keyboard is one-time, and the next bot reply after a role/contact
+// choice explicitly removes the keyboard (also clears the old persistent
+// keyboard already shown to existing users).
+const telegramRemoveKeyboardNext = new Set<string>();
 async function telegramSend(env: Env, psid: string, text: string, replyMarkup?: Row) {
   const chatId = psid.slice(3);
   if (!/^\d+$/.test(chatId)) return { ok: false, status: 0, error: 'bad_telegram_id' };
@@ -134,9 +139,13 @@ async function telegramSend(env: Env, psid: string, text: string, replyMarkup?: 
     if (wait > 0) await new Promise(r => setTimeout(r, wait));
     telegramLastSendAt.set(psid, Date.now());
     const payload: Row = { chat_id: chatId, text: chunks[i] };
-    if (replyMarkup && i === chunks.length - 1) payload.reply_markup = replyMarkup;
+    if (i === chunks.length - 1) {
+      if (replyMarkup) payload.reply_markup = replyMarkup;
+      else if (telegramRemoveKeyboardNext.has(psid)) payload.reply_markup = { remove_keyboard: true };
+    }
     last = await telegramApi(env, 'sendMessage', payload);
     if (last.ok) {
+      if (!replyMarkup && i === chunks.length - 1) telegramRemoveKeyboardNext.delete(psid);
       lastMessageSentAt.set(psid, Date.now());
       if (!WAITING_MSGS.includes(chunks[i])) lastRealMessageSentAt.set(psid, Date.now());
     } else {
@@ -3244,7 +3253,7 @@ const TG_START_TEXT = 'কাছের সেবায় স্বাগতম�
 const TG_KEYBOARD = { keyboard: [
   [{ text: 'সেবা দেবো' }, { text: 'সেবা নেবো' }],
   [{ text: 'আমার মোবাইল নম্বর পাঠান', request_contact: true }],
-], resize_keyboard: true, is_persistent: true };
+], resize_keyboard: true, one_time_keyboard: true };
 async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
   const updateId = Number(update?.update_id);
   if (!Number.isFinite(updateId)) return;
@@ -3261,8 +3270,10 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
     await telegramApi(env, 'answerCallbackQuery', { callback_query_id: String(cb.id || '') }).catch(() => {});
     const map: Record<string, string> = { seba_dibo: 'সেবা দেবো', seba_nibo: 'সেবা নেবো' };
     const text = map[String(cb.data || '')];
-    if (text && Number(chatId) === Number(fromId))
+    if (text && Number(chatId) === Number(fromId)) {
+      telegramRemoveKeyboardNext.add('tg:' + chatId);
       await enqueueText(env, 'tg:' + chatId, text, 'tgcb:' + String(cb.id || updateId));
+    }
     return;
   }
   const msg = update.message;
@@ -3280,6 +3291,7 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
     return;
   }
   if (msg.contact) {
+    telegramRemoveKeyboardNext.add(psid);
     // Only the user's OWN shared contact is accepted as their mobile.
     // It enters the normal text flow; it is NOT claimed OTP-verified.
     if (Number(msg.contact.user_id) !== fromId) {
@@ -3295,7 +3307,11 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
     await enqueueText(env, psid, 'আমার মোবাইল নম্বর: ' + digits, mid);
     return;
   }
-  if (text) { await enqueueText(env, psid, text, mid); return; }
+  if (text) {
+    if (/^(সেবা\s*(দেবো|দেব|দিবো|দিব|নেবো|নেব|নিবো|নিব)|seba\s*(dibo|debo|nibo|nebo))[\s।.!]*$/i.test(text))
+      telegramRemoveKeyboardNext.add(psid);
+    await enqueueText(env, psid, text, mid); return;
+  }
   const kind = msg.photo ? 'photo' : msg.voice ? 'voice' : msg.audio ? 'audio'
     : msg.video ? 'video' : msg.document ? 'document' : msg.sticker ? 'sticker'
     : msg.location ? 'location' : 'attachment';
