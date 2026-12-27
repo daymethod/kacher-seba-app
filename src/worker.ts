@@ -34,6 +34,8 @@ export interface Env {
   WAITING_AFTER_MS?: string | number; // test override only; production unset = 15000
   OUTBOUND_PACE_MS?: string | number; // test override only; production unset = 500
   PAGE_ID?: string;
+  TELEGRAM_BOT_TOKEN?: string; // BotFather token, FadeHost env only, never logged
+  TELEGRAM_WEBHOOK_SECRET?: string; // setWebhook secret_token, env only
 }
 export interface ChatMessage {
   role: string;
@@ -68,6 +70,89 @@ function timingSafeEqual(a: string, b: string) {
   let out = 0;
   for (let i = 0; i < a.length; i++) out |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return out === 0;
+}
+
+// ===== Telegram channel (Ira 2026-12-27: same app/DB/AI as Messenger) =====
+// Telegram users live in the SAME tables/session/queue with a "tg:<id>"
+// psid namespace, which can never collide with numeric Messenger PSIDs.
+// send()/senderAction()/sendSmart() route by prefix; Facebook restriction
+// state never gates Telegram, and Telegram failures never gate Messenger.
+// Inert when TELEGRAM_BOT_TOKEN is absent: webhook answers 503 and no
+// Telegram API call is attempted; Messenger behaviour is unchanged.
+function isTelegramPsid(psid?: string): boolean {
+  return typeof psid === 'string' && psid.startsWith('tg:');
+}
+function telegramConfigured(env: Env): boolean { return !!env.TELEGRAM_BOT_TOKEN; }
+let telegramCooldownUntil = 0; // Telegram 429 retry_after backoff (global, conservative)
+const telegramLastSendAt = new Map<string, number>();
+function sanitizeTgError(env: Env, msg: string): string {
+  let out = String(msg || '');
+  if (env.TELEGRAM_BOT_TOKEN) out = out.split(env.TELEGRAM_BOT_TOKEN).join('<redacted>');
+  return out.replace(/bot[^/\s]+/g, 'bot<redacted>').slice(0, 200);
+}
+async function telegramApi(env: Env, method: string, payload: Row): Promise<Row> {
+  if (!env.TELEGRAM_BOT_TOKEN) return { ok: false, status: 0, error: 'telegram_not_configured' };
+  const now = Date.now();
+  if (method === 'sendMessage' && now < telegramCooldownUntil)
+    return { ok: false, status: 429, retryAfter: Math.ceil((telegramCooldownUntil - now) / 1000), error: 'telegram_cooldown' };
+  const started = Date.now();
+  try {
+    const res = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_BOT_TOKEN + '/' + method, {
+      method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body: any = await res.json().catch(() => null);
+    console.log('TGAPI', new Date().toISOString(), method, res.status, (Date.now() - started) + 'ms');
+    if (res.ok && body && body.ok) return { ok: true, status: res.status, result: body.result };
+    const retryAfter = Number(body?.parameters?.retry_after || 0);
+    if (res.status === 429 || retryAfter > 0) {
+      // Respect Telegram backoff, capped at 5 min so a huge retry_after
+      // cannot silence the bot forever; ai_retry re-delivers later.
+      telegramCooldownUntil = Date.now() + Math.min(Math.max(retryAfter, 1), 300) * 1000;
+    }
+    return { ok: false, status: res.status, retryAfter: retryAfter || undefined,
+      error: sanitizeTgError(env, String(body?.description || ('http ' + res.status))) };
+  } catch (e: any) {
+    console.log('TGAPI fail', method, sanitizeTgError(env, e.name + ': ' + e.message));
+    return { ok: false, status: 0, error: sanitizeTgError(env, e.name + ': ' + e.message) };
+  }
+}
+async function telegramSend(env: Env, psid: string, text: string, replyMarkup?: Row) {
+  const chatId = psid.slice(3);
+  if (!/^\d+$/.test(chatId)) return { ok: false, status: 0, error: 'bad_telegram_id' };
+  // Telegram text limit is 4096 chars; chunk long AI replies.
+  const chunks: string[] = [];
+  let rest = String(text || '');
+  while (rest.length > 4000) { let cut = rest.lastIndexOf('\n', 4000); if (cut < 500) cut = 4000; chunks.push(rest.slice(0, cut)); rest = rest.slice(cut).trimStart(); }
+  if (rest) chunks.push(rest);
+  let last: Row = { ok: false, status: 0 };
+  for (let i = 0; i < chunks.length; i++) {
+    // Per-chat pacing (Telegram ~1 msg/s/chat); test timing scale = no wait.
+    const pace = Number((env as any).WAITING_AFTER_MS) > 0 ? 0 : 350;
+    const wait = (telegramLastSendAt.get(psid) || 0) + pace - Date.now();
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    telegramLastSendAt.set(psid, Date.now());
+    const payload: Row = { chat_id: chatId, text: chunks[i] };
+    if (replyMarkup && i === chunks.length - 1) payload.reply_markup = replyMarkup;
+    last = await telegramApi(env, 'sendMessage', payload);
+    if (last.ok) {
+      lastMessageSentAt.set(psid, Date.now());
+      if (!WAITING_MSGS.includes(chunks[i])) lastRealMessageSentAt.set(psid, Date.now());
+    } else {
+      await failLog(env, 'tg_send', { psid, status: last.status || 0,
+        error: sanitizeTgError(env, String(last.error || 'telegram send failed')) });
+      break;
+    }
+  }
+  return last;
+}
+const telegramLastTypingAt = new Map<string, number>();
+async function telegramTyping(env: Env, psid: string) {
+  const now = Date.now();
+  if (now - (telegramLastTypingAt.get(psid) || 0) < 4000) return; // chat action lasts ~5s
+  telegramLastTypingAt.set(psid, now);
+  await telegramApi(env, 'sendChatAction', { chat_id: psid.slice(3), action: 'typing' }).catch(() => {});
 }
 // --- Facebook API budget saving (2026-12-20, batched for next deploy) ---
 // Messenger budget is 200 x engaged users / rolling 24h, and every
@@ -179,8 +264,10 @@ async function clearFbRestriction(env: Env) {
 // no timer can fire another Graph attempt. Queued replies live in
 // ai_retry with next_at = restriction end; handlers queue their turn.
 function stopAllTypingAndWaiting() {
-  for (const psid of [...typingGuards.keys()]) stopTypingGuard(psid);
+  // Facebook hard restriction only: Telegram typing/waiting keep running.
+  for (const psid of [...typingGuards.keys()]) if (!isTelegramPsid(psid)) stopTypingGuard(psid);
   for (const guard of waitingGuards.values()) {
+    if (isTelegramPsid(guard.psid)) continue;
     guard.stopped = true; guard.stoppedReason = 'restricted'; guard.awaitingRetry = false;
     if (guard.timer) clearTimeout(guard.timer);
   }
@@ -210,6 +297,7 @@ async function loadFbRestriction(env: Env) {
   await fbRestrictionLoadPromise;
 }
 function fbCooldownUntil(psid?: string) {
+  if (isTelegramPsid(psid)) return 0; // Facebook restriction never gates Telegram
   return Math.max(fbGlobalCooldownUntil, fbHardRestrictionUntil,
     psid ? (fbPsidCooldownUntil.get(psid) || 0) : 0);
 }
@@ -322,6 +410,7 @@ async function isImportantReply(env: Env, psid: string, text: string): Promise<b
 // reply only, existing caps in sendSms, fb.me/kacherseba, never ask reply
 // to the sender number, logged into session, once per restriction episode.
 async function maybeSmsFallback(env: Env, psid: string, text: string, forceImportant = false): Promise<boolean> {
+  if (isTelegramPsid(psid)) return false; // SMS fallback is Messenger-restriction only
   if (!forceImportant && !(await isImportantReply(env, psid, text))) return false;
   const mobile = await mobileForPsid(env, psid);
   if (!mobile) { await appendSession(env, psid, 'assistant', '[SMS পাঠানো যায়নি: মোবাইল পাওয়া যায়নি] Messenger restricted'); return false; }
@@ -358,6 +447,7 @@ function gatedSendResult(psid: string) {
     restricted: true, hard, cooldownUntil: fbCooldownUntil(psid) };
 }
 async function send(env: Env, psid: string, text: string) {
+  if (isTelegramPsid(psid)) return telegramSend(env, psid, text);
   // Serialized: gate is re-checked inside the lock, so a concurrent
   // waiting/reply pair makes exactly one Graph attempt on restriction.
   return withFbGraphLock(() => sendLocked(env, psid, text));
@@ -402,6 +492,11 @@ async function sendLocked(env: Env, psid: string, text: string) {
   return last;
 }
 async function senderAction(env: Env, psid: string, action: string) {
+  if (isTelegramPsid(psid)) {
+    // Telegram has no mark_seen/typing_off; typing_on = sendChatAction.
+    if (action === 'typing_on') await telegramTyping(env, psid);
+    return;
+  }
   return withFbGraphLock(() => senderActionLocked(env, psid, action));
 }
 async function senderActionLocked(env: Env, psid: string, action: string) {
@@ -440,7 +535,7 @@ function startTypingGuard(env: Env, psid: string) {
   const timer = setInterval(() => {
     if (isSendRestricted(psid)) { stopTypingGuard(psid); return; }
     senderAction(env, psid, 'typing_on').catch(() => {});
-  }, TYPING_REFRESH_MS);
+  }, isTelegramPsid(psid) ? 4000 : TYPING_REFRESH_MS);
   if (timer && timer.unref) timer.unref();
   typingGuards.set(psid, timer);
 }
@@ -1144,6 +1239,13 @@ async function startSyncConversations(env: Env, cap = 5, waitUntil?: (p: Promise
 // attempt is written into the AI session.
 async function sendSmart(env: Env, psid: string, text: string) {
   if (env.STATE && await env.STATE.get('notify_off:' + psid)) return { via: 'opt_out', ok: false };
+  if (isTelegramPsid(psid)) {
+    // No 24h window / SMS fallback on Telegram: bot may message any user
+    // who has started it. Failure stays a failure (caller retries/logs).
+    const res: any = await send(env, psid, text);
+    if (res && res.ok) { await appendSession(env, psid, 'assistant', text); return { via: 'telegram', ok: true }; }
+    return { via: 'telegram', ok: false };
+  }
   const last = await lastInboundAt(env, psid);
   const outside = last > 0 && Date.now() - last > 24 * 60 * 60 * 1000;
   if (!outside) {
@@ -1467,6 +1569,7 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
   try{ if(env.DB){ if(Date.now()-catInfoCache.at>10*60*1000){ const cs=await env.DB.prepare('SELECT name_bn FROM categories WHERE active=1 ORDER BY id').all(); const names=(cs.results||[]).map(c=>c.name_bn).filter(Boolean); if(names.length) catInfoCache={at:Date.now(),text:'আমাদের সেবার তালিকা: '+names.join(', ')+', আরও বিভিন্ন ধরনের সেবা। ব্যবহারকারী কী কী সেবা পাওয়া যায় জানতে চাইলে এই তালিকা থেকে সহজভাবে জানাও, তালিকার বাইরের সেবা বানিয়ে বলবে না।'}; } catInfo=catInfoCache.text; } }catch{}
   const messages = [
     { role: 'system', content: systemPromptFor(env) },
+    ...(isTelegramPsid(psid) ? [{ role: 'system', content: 'CHANNEL: this user is chatting on Telegram, not Messenger. Same কাছের সেবা assistant, same rules. Never tell the user to message on Messenger/Facebook; continue here on Telegram.' }] : []),
     ...(catInfo?[{role:'system',content:catInfo}]:[]),
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
@@ -2018,11 +2121,11 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
   await ensureFeatures(env);
   await loadFbRestriction(env);
   if (nowMs < fbHardRestrictionUntil) {
-    // Hard restriction: push every pending retry to the restriction
-    // end in ONE update; zero Graph calls, no per-run send attempts.
-    await env.DB.prepare("UPDATE ai_retry SET next_at=? WHERE status='pending' AND next_at<?")
+    // Hard restriction: push every pending MESSENGER retry to the
+    // restriction end in ONE update; zero Graph calls. Telegram rows
+    // (psid 'tg:%') are NOT pushed and keep processing below.
+    await env.DB.prepare("UPDATE ai_retry SET next_at=? WHERE status='pending' AND next_at<? AND psid NOT LIKE 'tg:%'")
       .bind(fbHardRestrictionUntil, fbHardRestrictionUntil).run();
-    return 0;
   }
   const dueRows = (await env.DB.prepare("SELECT * FROM ai_retry WHERE status='pending' AND next_at<=? ORDER BY id LIMIT 20")
     .bind(nowMs).all()).results || [];
@@ -2319,7 +2422,7 @@ export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRe
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
-  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
+  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, handleTelegramUpdate, telegramSend, telegramApi, isTelegramPsid, telegramConfigured, __resetTelegramCooldown: () => { telegramCooldownUntil = 0; telegramLastSendAt.clear(); telegramLastTypingAt.clear(); }, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -3131,6 +3234,74 @@ async function drainQueue(env: Env){
   for(const r of rows){ try{await processQueue(env,r.psid);}catch (e: any){console.log('drain fail',e.message);} }
 }
 
+
+// ===== Telegram webhook update handling (Ira 2026-12-27) =====
+// Private chats only (group messages ignored: no group spam surface).
+// Text/caption/contact/button all enter the SAME queue -> handleTextAI
+// pipeline as Messenger, keyed by tg:<chat_id>. Non-text without caption
+// gets the exact NON_TEXT_REPLY with zero AI (same rule as Messenger).
+const TG_START_TEXT = 'কাছের সেবায় স্বাগতম। আপনি সেবা দিবেন, নাকি সেবা নিবেন? নিচের বোতাম চাপুন, অথবা লিখে জানান। রেজিস্ট্রেশন সম্পূর্ণ ফ্রি।';
+const TG_KEYBOARD = { keyboard: [
+  [{ text: 'সেবা দেবো' }, { text: 'সেবা নেবো' }],
+  [{ text: 'আমার মোবাইল নম্বর পাঠান', request_contact: true }],
+], resize_keyboard: true, is_persistent: true };
+async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
+  const updateId = Number(update?.update_id);
+  if (!Number.isFinite(updateId)) return;
+  const mid = 'tgupd:' + updateId;
+  if (env.STATE) {
+    const seenKey = 'tg:update:' + updateId;
+    if (await env.STATE.get(seenKey)) return; // duplicate delivery
+    await env.STATE.put(seenKey, '1', { expirationTtl: 86400 });
+  }
+  const cb = update.callback_query;
+  if (cb) {
+    const chatId = cb.message?.chat?.id; const fromId = cb.from?.id;
+    if (!chatId || cb.message?.chat?.type !== 'private' || cb.from?.is_bot) return;
+    await telegramApi(env, 'answerCallbackQuery', { callback_query_id: String(cb.id || '') }).catch(() => {});
+    const map: Record<string, string> = { seba_dibo: 'সেবা দেবো', seba_nibo: 'সেবা নেবো' };
+    const text = map[String(cb.data || '')];
+    if (text && Number(chatId) === Number(fromId))
+      await enqueueText(env, 'tg:' + chatId, text, 'tgcb:' + String(cb.id || updateId));
+    return;
+  }
+  const msg = update.message;
+  if (!msg || !msg.chat || msg.chat.type !== 'private' || !msg.from || msg.from.is_bot) return;
+  const chatId = Number(msg.chat.id); const fromId = Number(msg.from.id);
+  if (!Number.isFinite(chatId) || chatId !== fromId) return;
+  const psid = 'tg:' + chatId;
+  if (env.STATE) await env.STATE.put('lastin:' + psid, String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
+  const rawText = typeof msg.text === 'string' ? msg.text
+    : (typeof msg.caption === 'string' ? msg.caption : '');
+  const text = rawText.trim().slice(0, 8000); // malformed/huge guard
+  if (/^\/(start|help)(@\w+)?(\s|$)/.test(text)) {
+    const sent: any = await telegramSend(env, psid, TG_START_TEXT, TG_KEYBOARD);
+    if (sent && sent.ok) await appendSession(env, psid, 'assistant', TG_START_TEXT);
+    return;
+  }
+  if (msg.contact) {
+    // Only the user's OWN shared contact is accepted as their mobile.
+    // It enters the normal text flow; it is NOT claimed OTP-verified.
+    if (Number(msg.contact.user_id) !== fromId) {
+      await telegramSend(env, psid, 'অনুগ্রহ করে নিজের মোবাইল নম্বর পাঠান, অথবা লিখে জানান।');
+      return;
+    }
+    let digits = String(msg.contact.phone_number || '').replace(/\D/g, '');
+    if (digits.startsWith('880')) digits = '0' + digits.slice(3);
+    if (!/^01[3-9]\d{8}$/.test(digits)) {
+      await telegramSend(env, psid, 'অনুগ্রহ করে বাংলাদেশের সচল মোবাইল নম্বরটি লিখে জানান।');
+      return;
+    }
+    await enqueueText(env, psid, 'আমার মোবাইল নম্বর: ' + digits, mid);
+    return;
+  }
+  if (text) { await enqueueText(env, psid, text, mid); return; }
+  const kind = msg.photo ? 'photo' : msg.voice ? 'voice' : msg.audio ? 'audio'
+    : msg.video ? 'video' : msg.document ? 'document' : msg.sticker ? 'sticker'
+    : msg.location ? 'location' : 'attachment';
+  await enqueueNonText(env, psid, kind, mid);
+}
+
 const LANDING = `<!doctype html>
 <html lang="bn">
 <head>
@@ -3229,7 +3400,7 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContextLike) {
     const url = new URL(req.url);
     if (url.pathname === '/health') { await loadFbRestriction(env);
-      return Response.json({ ok: true, service: 'kacher-seba-messenger', otp_enabled: otpEnabled(env),
+      return Response.json({ ok: true, service: 'kacher-seba-messenger', otp_enabled: otpEnabled(env), telegram_configured: telegramConfigured(env),
         fb_restriction: fbRestrictionState() }); }
 
     if (url.pathname === '/admin/messenger-profile' && (req.method === 'POST' || req.method === 'GET')) {
@@ -3427,6 +3598,41 @@ export default {
       const out = [];
       for (const r of (open.results || [])) out.push({ request_id: r.id, notified: await notifyProvidersForRequest(env, r.id) });
       return Response.json({ ok: true, results: out });
+    }
+    if (url.pathname === '/admin/telegram-setup' && req.method === 'POST') {
+      // One-time/refresh: setWebhook with secret + report bot identity.
+      // SYNC_TOKEN only; token/secret values are never returned or logged.
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      if (!env.TELEGRAM_BOT_TOKEN) return Response.json({ ok: false, error: 'TELEGRAM_BOT_TOKEN missing in env' }, { status: 400 });
+      if (!env.TELEGRAM_WEBHOOK_SECRET) return Response.json({ ok: false, error: 'TELEGRAM_WEBHOOK_SECRET missing in env' }, { status: 400 });
+      const me: any = await telegramApi(env, 'getMe', {});
+      if (!me.ok) return Response.json({ ok: false, error: 'getMe failed: ' + sanitizeTgError(env, String(me.error || me.status)) }, { status: 502 });
+      const hook: any = await telegramApi(env, 'setWebhook', {
+        url: 'https://kacher-seba.fadehost.app/telegram-webhook',
+        secret_token: env.TELEGRAM_WEBHOOK_SECRET,
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: false,
+      });
+      const info: any = await telegramApi(env, 'getWebhookInfo', {});
+      return Response.json({ ok: !!hook.ok, bot_username: me.result?.username || null,
+        bot_name: me.result?.first_name || null,
+        webhook_url: info.result?.url || null,
+        pending_update_count: info.result?.pending_update_count ?? null,
+        last_error_message: info.result?.last_error_message ? sanitizeTgError(env, String(info.result.last_error_message)) : null });
+    }
+    if (url.pathname === '/telegram-webhook') {
+      if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+      // Inert + safe until Ira sets both env values in FadeHost.
+      if (!env.TELEGRAM_BOT_TOKEN) return Response.json({ ok: false, error: 'telegram_not_configured' }, { status: 503 });
+      if (!env.TELEGRAM_WEBHOOK_SECRET) return Response.json({ ok: false, error: 'telegram_webhook_secret_missing' }, { status: 503 });
+      const secret = req.headers.get('x-telegram-bot-api-secret-token') || '';
+      if (!timingSafeEqual(secret, env.TELEGRAM_WEBHOOK_SECRET)) return new Response('Forbidden', { status: 403 });
+      let body; try { body = await req.json(); } catch { return new Response('Bad JSON', { status: 400 }); }
+      ctx.waitUntil(handleTelegramUpdate(env, body).catch(async (e: any) => {
+        await failLog(env, 'tg_webhook', { error: sanitizeTgError(env, e.message) }).catch(() => {});
+      }));
+      return Response.json({ ok: true });
     }
     if (url.pathname === '/about') return new Response(ABOUT, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
     if (url.pathname === '/terms') return new Response(TERMS, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });

@@ -265,6 +265,8 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
     SYNC_TOKEN: process.env.SYNC_TOKEN,
     EMAIL_API_URL: process.env.EMAIL_API_URL,
     EMAIL_API_KEY: process.env.EMAIL_API_KEY,
+    TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
+    TELEGRAM_WEBHOOK_SECRET: process.env.TELEGRAM_WEBHOOK_SECRET,
     ...envOverrides,
   };
   const ctx = { waitUntil(p: Promise<unknown>) { Promise.resolve(p).catch((e: any) => console.log('waitUntil fail', e && e.message)); } };
@@ -283,7 +285,7 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
           dbOk = true;
         } catch (e: any) { console.log('health db fail', e.message); }
         res.writeHead(dbOk ? 200 : 503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: dbOk, service: 'kacher-seba-messenger', db: dbOk ? 'ok' : 'fail', otp_enabled: !['false','0','off','no'].includes(String(env.OTP_ENABLED ?? 'true').trim().toLowerCase()) }));
+        res.end(JSON.stringify({ ok: dbOk, service: 'kacher-seba-messenger', db: dbOk ? 'ok' : 'fail', otp_enabled: !['false','0','off','no'].includes(String(env.OTP_ENABLED ?? 'true').trim().toLowerCase()), telegram_configured: !!env.TELEGRAM_BOT_TOKEN }));
         return;
       }
       // Protected old-SQLite download: backup must live on Muse computer,
