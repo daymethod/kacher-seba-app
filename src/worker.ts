@@ -76,7 +76,7 @@ function timingSafeEqual(a: string, b: string) {
 // (enqueueText + handleTextAI both fired mark_seen + typing_on per message),
 // plus a typing refresh every 8s and a typing_off after the reply.
 // Now: sender actions are de-duplicated per user, typing refreshes every
-// 15s (indicator lasts ~20s), typing_off is skipped when a message was
+// 10s (indicator lasts ~20s), typing_off is skipped when a message was
 // just sent (sending clears it), every Graph call is logged with Meta's
 // rate-limit usage headers, and sender actions pause for 15 minutes after
 // a restriction/rate-limit error instead of hammering the budget.
@@ -335,6 +335,40 @@ async function senderActionLocked(env: Env, psid: string, action: string) {
     logFbCall(action, res, started);
     if (!res.ok) await noteFbError('sender_action ' + action, res, env, psid);
   } catch (e: any) { console.log('sender_action fail', action, e.message); }
+}
+// Typing indicator (Ira, corrected 2026-12-26): typing_on refreshes
+// every 10 seconds ONLY during Phase 1. At the start of Phase 2 the
+// refresh stops and typing_off is sent. Waiting messages still go
+// every 15 seconds until reply/fallback/restriction. A later Phase 1
+// (e.g. ai_retry) starts typing again; final reply/fallback/restriction
+// also stops it.
+const TYPING_REFRESH_MS = 10000;
+const typingGuards = new Map<string, any>();
+function startTypingGuard(env: Env, psid: string) {
+  if (typingGuards.has(psid)) return;
+  const timer = setInterval(() => {
+    if (isSendRestricted(psid)) { stopTypingGuard(psid); return; }
+    senderAction(env, psid, 'typing_on').catch(() => {});
+  }, TYPING_REFRESH_MS);
+  if (timer && timer.unref) timer.unref();
+  typingGuards.set(psid, timer);
+}
+function stopTypingGuard(psid: string) {
+  const timer = typingGuards.get(psid);
+  if (timer) clearInterval(timer);
+  typingGuards.delete(psid);
+}
+function typingPhaseCallbacks(env: Env, psid: string) {
+  return {
+    onPhase1Start: async () => {
+      startTypingGuard(env, psid);
+      await senderAction(env, psid, 'typing_on');
+    },
+    onPhase2Start: async () => {
+      stopTypingGuard(psid);
+      await senderAction(env, psid, 'typing_off');
+    },
+  };
 }
 async function getState(env: Env, psid: string) {
   if (!env.STATE) return null;
@@ -1056,7 +1090,7 @@ async function failLog(env: Env, stage: string, detail: Row){
 async function emailModelErrors(env: Env, errors: any[]) {
   if (!errors.length || !env.EMAIL_API_URL) return;
   try {
-    const sig = errors.map(e => e.provider + ':' + (e.status || '') + ':' + String(e.error || '').slice(0, 80)).join('|');
+    const sig = errors.map(e => e.provider + ':' + (e.phase || '') + ':' + (e.status || '') + ':' + String(e.error || '').slice(0, 80)).join('|');
     const key = 'modelerr:' + sig.slice(0, 180);
     if (env.STATE) {
       const seen = await env.STATE.get(key);
@@ -1068,7 +1102,7 @@ async function emailModelErrors(env: Env, errors: any[]) {
       'Time: ' + new Date().toISOString(),
       'Errors (' + errors.length + '):',
       ...errors.map((e, i) => (i + 1) + '. Provider: ' + e.provider + '\n   Model: ' + e.model +
-        '\n   Stage: ' + e.stage + '\n   Status: ' + (e.status || '-') +
+        '\n   Phase: ' + (e.phase || '-') + '\n   Stage: ' + e.stage + '\n   Status: ' + (e.status || '-') +
         '\n   Latency ms: ' + (e.latency_ms || '-') + '\n   Error: ' + e.error),
       '',
       'Sent automatically by the app code. No AI used to send this email.',
@@ -1093,72 +1127,132 @@ function noteProviderFailure(name: string, status: number, error: string) {
     : 60 * 1000;
   providerCooldownUntil.set(name, Date.now() + ms);
 }
-// No total model time budget (Ira 2026-12-21): the waiting response
-// covers slow models. Per-provider timeouts still apply.
-async function callAI(env: Env, messages: ChatMessage[], psid?: string) {
-  // Ira 2026-12-21 AI chain, sequential (no parallel race, protect quotas):
-  // SubQ Savant primary -> Enrai GLM 5.2 -> Z.ai glm-4.5-flash (thinking
-  // disabled). Missing key = stage skipped cleanly (fail-logged once here).
+// Two-phase model reply technique (Ira 2026-12-26):
+// Phase 1: SubQ Savant -> Enrai GLM 5.2 -> Z.ai GLM-4.5-Flash, each
+// provider attempt (including its tool rounds) capped at 30 seconds.
+// Phase 2, only if every Phase 1 attempt fails: the same sequential
+// order again, with NO fetch AbortSignal/timeout and no total budget,
+// until a provider returns usable text or a real error. Sequential in
+// both phases (no parallel race, protect quotas).
+// Circuit breaker choice: Phase 1 respects a pre-existing cooldown;
+// Phase 2 deliberately bypasses cooldowns, including cooldowns created
+// by Phase 1 failures in this same reply, so every model is actually
+// tried again. Missing API key is the only impossible attempt. A
+// Phase 2 success clears that provider cooldown and sends NO model-
+// error email for earlier failures; email is sent only if Phase 2 also
+// fails on every provider. Callers schedule ai_retry/fallback only
+// after this function returns null (i.e. after Phase 2).
+const AI_PHASE1_TIMEOUT_MS = 30000;
+async function callAI(env: Env, messages: ChatMessage[], psid?: string,
+    opts?: { phase1TimeoutMs?: number; onPhase1Start?: () => void | Promise<void>; onPhase2Start?: () => void | Promise<void> }) {
   const providers = [
-    { name: 'SubQ', url: 'https://api.subq.ai/v1/chat/completions', key: env.SUBQ_API_KEY, model: 'subq-savant-latest', headers: {} as Record<string,string>, timeout: 30000, extra: {} as Record<string, any> },
-    { name: 'Enrai', url: 'https://enrai.web.id/v1/chat/completions', key: env.ENRAI_API_KEY, model: 'GLM 5.2', headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 30000, extra: {} as Record<string, any> },
-    { name: 'Zai', url: 'https://api.z.ai/api/paas/v4/chat/completions', key: env.ZAI_API_KEY, model: 'glm-4.5-flash', headers: {} as Record<string,string>, timeout: 24000, extra: { thinking: { type: 'disabled' } } as Record<string, any> },
+    { name: 'SubQ', url: 'https://api.subq.ai/v1/chat/completions', key: env.SUBQ_API_KEY, model: 'subq-savant-latest', headers: {} as Record<string,string>, extra: {} as Record<string, any> },
+    { name: 'Enrai', url: 'https://enrai.web.id/v1/chat/completions', key: env.ENRAI_API_KEY, model: 'GLM 5.2', headers: { 'User-Agent': 'Mozilla/5.0' }, extra: {} as Record<string, any> },
+    { name: 'Zai', url: 'https://api.z.ai/api/paas/v4/chat/completions', key: env.ZAI_API_KEY, model: 'glm-4.5-flash', headers: {} as Record<string,string>, extra: { thinking: { type: 'disabled' } } as Record<string, any> },
   ];
+  const phase1TimeoutMs = opts?.phase1TimeoutMs && opts.phase1TimeoutMs > 0
+    ? opts.phase1TimeoutMs : AI_PHASE1_TIMEOUT_MS;
   const modelErrors: any[] = [];
-  for (const p of providers) {
-    if (!p.key) { modelErrors.push({provider:p.name,model:p.model,stage:'ai_no_key',error:'missing_key_skip'}); await failLog(env,'ai_no_key',{provider:p.name,model:p.model,error:'missing_key_skip'}); continue; }
-    if (Date.now() < (providerCooldownUntil.get(p.name) || 0)) {
-      modelErrors.push({provider:p.name,model:p.model,stage:'circuit_open',error:'cooldown_skip'});
-      await failLog(env,'circuit_open',{provider:p.name,model:p.model,error:'cooldown_skip'}); continue;
-    }
-    const providerTimeout = p.timeout;
-    const msgs: any[] = messages.map(m => ({ ...m })); const aiStarted = Date.now();
-    // Data tools only for a real user turn (psid known); parse/category/
-    // summary calls get web_search only. Tool loop max 2 rounds, each
-    // fetch inside the provider timeout; waiting guard covers tool time.
-    const tools = aiToolsFor(env, psid);
-    try {
-      let out = '';
-      for (let round = 0; round <= 2; round++) {
-        const remaining = providerTimeout - (Date.now() - aiStarted);
-        if (round > 0 && remaining < 1000) break;
-        const res = await fetch(p.url, {
-          method: 'POST',
-          signal: AbortSignal.timeout(Math.max(1000, remaining)),
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + p.key, ...p.headers },
-          body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools }),
-        });
-        if (!res.ok && round === 0 && msgs.some((m: any) => m.role === 'tool' && String(m.tool_call_id || '').startsWith('prefetch_'))) {
-          // Provider rejected the deterministic tool-result sequence:
-          // retry once with the same results as a system message (still
-          // same-request only, never session).
-          const converted = msgs.filter((m: any) => !(m.role === 'assistant' && m.tool_calls))
-            .map((m: any) => m.role === 'tool'
-              ? { role: 'system', content: 'Function result (live database data for this user): ' + m.content } : m);
-          msgs.length = 0; msgs.push(...converted); round = -1; continue;
-        }
-        if (!res.ok) { const errText=(await res.text().catch(()=>'')).slice(0,500); noteProviderFailure(p.name,res.status,errText||'http_error'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_http',status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_http',{provider:p.name,model:p.model,status:res.status,error:errText||'http_error',latency_ms:Date.now()-aiStarted}); out=''; break; }
-        const j = await res.json();
-        const msg = j.choices?.[0]?.message;
-        if (msg?.tool_calls?.length && round < 2) {
-          msgs.push(msg);
-          for (const tc of msg.tool_calls.slice(0, 3)) {
-            let args: Row = {}; try { args = JSON.parse(tc.function?.arguments || '{}'); } catch {}
-            const result = await runAiTool(env, psid || '', String(tc.function?.name || ''), args);
-            msgs.push({ role: 'tool', tool_call_id: tc.id, content: result });
+  const record = async (phase: number, provider: any, stage: string,
+      detail: Row = {}) => {
+    const row = { provider: provider.name, model: provider.model, phase,
+      attempt: phase, stage, ...detail };
+    modelErrors.push(row);
+    console.log('AI_ATTEMPT ' + JSON.stringify({ phase, attempt: phase,
+      provider: provider.name, model: provider.model, stage,
+      status: detail.status || null, latency_ms: detail.latency_ms ?? null,
+      outcome: 'fail' }));
+    await failLog(env, stage, { provider: provider.name, model: provider.model,
+      psid, status: detail.status, error: detail.error,
+      latency_ms: detail.latency_ms,
+      extra: { phase, attempt: phase } });
+  };
+  for (const phase of [1, 2]) {
+    try { await (phase === 1 ? opts?.onPhase1Start?.() : opts?.onPhase2Start?.()); } catch {}
+    for (const p of providers) {
+      if (!p.key) {
+        await record(phase, p, 'ai_no_key', { error: 'missing_key_skip' });
+        continue;
+      }
+      if (phase === 1 && Date.now() < (providerCooldownUntil.get(p.name) || 0)) {
+        await record(phase, p, 'circuit_open', { error: 'cooldown_skip' });
+        continue;
+      }
+      const msgs: any[] = messages.map(m => ({ ...m }));
+      const aiStarted = Date.now();
+      // Data tools only for a real user turn (psid known); parse/category/
+      // summary calls get web_search only. Tool loop max 2 rounds. The
+      // Phase 1 cap covers the whole provider attempt; Phase 2 fetches
+      // carry no signal at all.
+      const tools = aiToolsFor(env, psid);
+      let httpFailed = false;
+      try {
+        let out = '';
+        for (let round = 0; round <= 2; round++) {
+          const init: any = {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + p.key, ...p.headers },
+            body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools }),
+          };
+          if (phase === 1) {
+            const remaining = phase1TimeoutMs - (Date.now() - aiStarted);
+            if (remaining <= 0) throw new DOMException(
+              'Phase 1 provider attempt exceeded ' + phase1TimeoutMs + 'ms', 'TimeoutError');
+            init.signal = AbortSignal.timeout(remaining);
           }
-          continue;
+          const res = await fetch(p.url, init);
+          if (!res.ok && round === 0 && msgs.some((m: any) => m.role === 'tool' && String(m.tool_call_id || '').startsWith('prefetch_'))) {
+            // Provider rejected the deterministic tool-result sequence:
+            // retry once with the same results as a system message (still
+            // same phase/provider attempt, never session).
+            const converted = msgs.filter((m: any) => !(m.role === 'assistant' && m.tool_calls))
+              .map((m: any) => m.role === 'tool'
+                ? { role: 'system', content: 'Function result (live database data for this user): ' + m.content } : m);
+            msgs.length = 0; msgs.push(...converted); round = -1; continue;
+          }
+          if (!res.ok) {
+            const errText = (await res.text().catch(() => '')).slice(0, 500);
+            noteProviderFailure(p.name, res.status, errText || 'http_error');
+            await record(phase, p, 'ai_http', { status: res.status,
+              error: errText || 'http_error', latency_ms: Date.now() - aiStarted });
+            httpFailed = true; out = ''; break;
+          }
+          const j = await res.json();
+          const msg = j.choices?.[0]?.message;
+          if (msg?.tool_calls?.length && round < 2) {
+            msgs.push(msg);
+            for (const tc of msg.tool_calls.slice(0, 3)) {
+              let args: Row = {}; try { args = JSON.parse(tc.function?.arguments || '{}'); } catch {}
+              const result = await runAiTool(env, psid || '', String(tc.function?.name || ''), args);
+              msgs.push({ role: 'tool', tool_call_id: tc.id, content: result });
+            }
+            continue;
+          }
+          out = stripToolMarkup(String(msg?.content || ''));
+          break;
         }
-        out = stripToolMarkup(String(msg?.content || ''));
-        break;
+        if (out) {
+          providerCooldownUntil.delete(p.name);
+          console.log('AI_ATTEMPT ' + JSON.stringify({ phase, attempt: phase,
+            provider: p.name, model: p.model, stage: 'ai_ok',
+            latency_ms: Date.now() - aiStarted, outcome: 'success' }));
+          return out;
+        }
+        if (!httpFailed) {
+          noteProviderFailure(p.name, 0, 'empty_response');
+          await record(phase, p, 'ai_empty', { error: 'empty_response',
+            latency_ms: Date.now() - aiStarted });
+        }
+      } catch (e: any) {
+        noteProviderFailure(p.name, 0, e.name + ': ' + e.message);
+        await record(phase, p, 'ai_fail', { error: e.name + ': ' + e.message,
+          latency_ms: Date.now() - aiStarted });
       }
-      if (out) { providerCooldownUntil.delete(p.name); const em=modelErrors.filter(e=>e.stage!=='circuit_open'); if (em.length) await emailModelErrors(env, em); return out; }
-      if (!modelErrors.some(e => e.provider === p.name && e.stage === 'ai_http')) {
-        noteProviderFailure(p.name,0,'empty_response'); modelErrors.push({provider:p.name,model:p.model,stage:'ai_empty',error:'empty_response'}); await failLog(env,'ai_empty',{provider:p.name,model:p.model,error:'empty_response'});
-      }
-    } catch (e: any) { noteProviderFailure(p.name,0,e.name+': '+e.message); modelErrors.push({provider:p.name,model:p.model,stage:'ai_fail',error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); await failLog(env,'ai_fail',{provider:p.name,model:p.model,error:e.name+': '+e.message,latency_ms:Date.now()-aiStarted}); }
+    }
   }
-  const emFinal=modelErrors.filter(e=>e.stage!=='circuit_open'); if (emFinal.length) await emailModelErrors(env, emFinal);
+  const emFinal = modelErrors.filter(e => e.stage !== 'circuit_open');
+  if (emFinal.length) await emailModelErrors(env, emFinal);
   return null;
 }
 function stripMarkdown(s: unknown){return String(s||'').replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 $2').replace(/```[\s\S]*?```/g,m=>m.replace(/```\w*/g,'')).replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1').replace(/^#{1,6}\s+/gm,'').replace(/[*#`|]/g,'');}
@@ -1292,7 +1386,7 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
       ...prefetched.map((f, i) => ({ role: 'tool', tool_call_id: 'prefetch_' + (i + 1), content: f.result })),
     ] : []),
   ];
-  const out = await callAI(env, messages, psid);
+  const out = await callAI(env, messages, psid, state.typingCallbacks);
   if (!out) return out;
   const guarded = guardOutputReply(stripToolMarkup(out), { otpOff: !otpEnabled(env), userText: text });
   if (guarded.actions.length)
@@ -1920,10 +2014,11 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
       try { session = JSON.parse(await env.STATE.get('session:' + r.psid) || 'null'); } catch {}
     }
     const retryHistory = [...history, { role: 'user', content: retryText }];
-    const reply = await aiReply(env, r.psid, retryText, { history: retryHistory, session, summary });
+    const reply = await aiReply(env, r.psid, retryText, { history: retryHistory, session, summary, typingCallbacks: typingPhaseCallbacks(env, r.psid) });
     if (reply) {
       const clean = stripMarkdown(reply);
       const sent = await send(env, r.psid, clean);
+      stopTypingGuard(r.psid); // final reply sent (or restriction): no more refresh
       if (sent && sent.ok) {
         await appendSession(env, r.psid, 'assistant', clean);
         await env.DB.prepare("UPDATE ai_retry SET status='done' WHERE id=?").bind(r.id).run(); n++;
@@ -2120,7 +2215,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
+export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
@@ -2520,8 +2615,9 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   const guard = waitingGuardFor(env, psid, receivedAt, text, turn);
   await senderAction(env, psid, 'mark_seen');
   await senderAction(env, psid, 'typing_on');
-  // Ira: typing indicator must not stop before AI reply — refresh it until reply sent.
-  const typingTimer = setInterval(() => { senderAction(env, psid, 'typing_on').catch(() => {}); }, 10000);
+  // Typing only during Phase 1 (refresh 10s); Phase 2 start stops it
+  // and sends typing_off via typingPhaseCallbacks. Waiting msgs continue.
+  startTypingGuard(env, psid);
   const handlerStartedAt = Date.now();
   let replySent = false;
   try {
@@ -2567,7 +2663,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       const s = await callAI(env, [
         { role: 'system', content: SUMMARY_PROMPT },
         { role: 'user', content: (summary ? 'আগের সারসংক্ষেপ: ' + summary + '\n\n' : '') + toSummarize.map(m => m.role + ': ' + m.content).join('\n') },
-      ]);
+      ], psid, typingPhaseCallbacks(env, psid));
       if (s) { summary = s; history = keep; if (env.STATE) await env.STATE.put('summary:' + psid, summary, { expirationTtl: 60 * 60 * 24 * 365 }); }
       else { history = history.slice(-20);
         await failLog(env, 'summary_ai', { psid, error: 'summary models failed; continuing to reply' }); }
@@ -2575,7 +2671,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     session.turns = (session.turns || 0) + 1; session.lastActivity = now;
     // Waiting guard (started at receipt) sends WAITING_MSG at 15s if no
     // outbound yet; AI keeps trying with no total time budget (Ira).
-    let reply = await aiReply(env, psid, text, { history, session, summary });
+    let reply = await aiReply(env, psid, text, { history, session, summary, typingCallbacks: typingPhaseCallbacks(env, psid) });
     let waitingSent = guard.waitingSent;
     // AI failed on all providers (any stage incl. summary): waiting alone
     // is not final — schedule retry 20m x3 then FALLBACK_MSG, guaranteed
@@ -2728,7 +2824,8 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     } }
   // Sending a message already clears the typing indicator; only spend a
   // typing_off call when this handler sent nothing (error paths).
-  finally { clearInterval(typingTimer); completeWaitingTurn(psid, turn); if ((lastMessageSentAt.get(psid) || 0) < handlerStartedAt) await senderAction(env, psid, 'typing_off'); }
+  finally { const wasTyping = typingGuards.has(psid); stopTypingGuard(psid); completeWaitingTurn(psid, turn);
+    if (wasTyping && (lastMessageSentAt.get(psid) || 0) < handlerStartedAt) await senderAction(env, psid, 'typing_off'); }
 }
 
 // --- Queue system (Ira 2026-12-21 rollback: "rollback to queue
