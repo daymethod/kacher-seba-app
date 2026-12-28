@@ -23,8 +23,12 @@ export interface Env {
   PAGE_ACCESS_TOKEN?: string;
   APP_SECRET?: string;
   SUBQ_API_KEY?: string;
+  DL_API_KEY?: string; // DL first fallback model, FadeHost env only
+  DL_MODEL?: string; // optional override, default deepseek/deepseek-v4.1-flash-1214
   ENRAI_API_KEY?: string;
   ZAI_API_KEY?: string;
+  TAVILY_API_KEY?: string; // real web search primary, FadeHost env only
+  EXA_API_KEY?: string; // real web search fallback, FadeHost env only
   SMS_API_KEY?: string;
   SMS_SENDER_ID?: string;
   OTP_ENABLED?: string | boolean; // Ira temporary experiment: 'false' disables OTP, default on
@@ -1120,7 +1124,7 @@ async function runAiTool(env: Env, psid: string, name: string, args: Row): Promi
   try {
     if (!otpEnabled(env) && (name === 'verify_otp' || name === 'resend_otp'))
       return JSON.stringify({ ok: false, status: 'otp_disabled', sent: false });
-    if (name === 'web_search') return (await webSearch(String(args?.query || ''))) || 'No result';
+    if (name === 'web_search') return (await webSearch(env, String(args?.query || ''))) || 'No result';
     if (name === 'get_registration_data') return JSON.stringify(await getRegistrationData(env, psid));
     if (name === 'get_order_data') return JSON.stringify(await getOrderData(env, psid));
     if (name === 'get_task_data') return JSON.stringify(await getTaskData(env, psid));
@@ -1349,6 +1353,8 @@ async function callAI(env: Env, messages: ChatMessage[], psid?: string,
     opts?: { phase1TimeoutMs?: number; onPhase1Start?: () => void | Promise<void>; onPhase2Start?: () => void | Promise<void> }) {
   const providers = [
     { name: 'SubQ', url: 'https://api.subq.ai/v1/chat/completions', key: env.SUBQ_API_KEY, model: 'subq-savant-latest', headers: {} as Record<string,string>, extra: {} as Record<string, any> },
+    // Ira 2026-12-29: DL is first fallback (SubQ -> DL -> Enrai -> Zai).
+    { name: 'DL', url: 'https://api.dl.new/v1/chat/completions', key: env.DL_API_KEY, model: env.DL_MODEL || 'deepseek/deepseek-v4.1-flash-1214', headers: {} as Record<string,string>, extra: {} as Record<string, any> },
     { name: 'Enrai', url: 'https://enrai.web.id/v1/chat/completions', key: env.ENRAI_API_KEY, model: 'GLM 5.2', headers: { 'User-Agent': 'Mozilla/5.0' }, extra: {} as Record<string, any> },
     { name: 'Zai', url: 'https://api.z.ai/api/paas/v4/chat/completions', key: env.ZAI_API_KEY, model: 'glm-4.5-flash', headers: {} as Record<string,string>, extra: { thinking: { type: 'disabled' } } as Record<string, any> },
   ];
@@ -1458,13 +1464,100 @@ async function callAI(env: Env, messages: ChatMessage[], psid?: string,
   return null;
 }
 function stripMarkdown(s: unknown){return String(s||'').replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 $2').replace(/```[\s\S]*?```/g,m=>m.replace(/```\w*/g,'')).replace(/\*\*([^*]+)\*\*/g,'$1').replace(/__([^_]+)__/g,'$1').replace(/^#{1,6}\s+/gm,'').replace(/[*#`|]/g,'');}
-async function webSearch(q: string){try{const r=await fetch('https://api.duckduckgo.com/?q='+encodeURIComponent(q)+'&format=json&no_html=1&skip_disambig=1',{signal:AbortSignal.timeout(8000)});const j=await r.json();return [j.AbstractText,...(j.RelatedTopics||[]).slice(0,3).map((x: any)=>x.Text)].filter(Boolean).join(' | ').slice(0,1200)}catch (e: any){return ''}}
+// Real web search (Ira 2026-12-29): Tavily primary -> Exa fallback ->
+// DuckDuckGo instant-answer last. Keys FadeHost env only, never logged.
+// Query is sanitised (mobile-like numbers stripped), cached 7 days in
+// STATE, daily caps protect free tiers (Tavily 30/day, Exa 80/day).
+const searchCooldownUntil = new Map<string, number>();
+function cleanSearchQuery(q: string): string {
+  return String(q || '').replace(/\+?8801[3-9]\d{8}|01[3-9]\d{8}/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+async function searchDailyCap(env: Env, name: string, cap: number): Promise<boolean> {
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    const key = 'searchcap:' + name + ':' + day;
+    const n = Number(await env.STATE.get(key) || 0);
+    if (n >= cap) return false;
+    await env.STATE.put(key, String(n + 1), { expirationTtl: 172800 });
+    return true;
+  } catch { return true; }
+}
+function fmtSearchResults(rows: any[]): string {
+  return rows.filter(Boolean).slice(0, 5).map((x: any) =>
+    [x.title, x.content, x.url].filter(Boolean).join(' — ').slice(0, 600)
+  ).join(' | ').slice(0, 2500);
+}
+async function webSearch(env: Env, rawQ: string): Promise<string> {
+  const q = cleanSearchQuery(rawQ);
+  if (!q) return '';
+  const cacheKey = 'websearch:' + q.toLowerCase();
+  try { const c = await env.STATE.get(cacheKey); if (c) return c; } catch {}
+  const save = async (out: string) => {
+    if (out) { try { await env.STATE.put(cacheKey, out, { expirationTtl: 604800 }); } catch {} }
+    return out;
+  };
+  // Tavily: POST https://api.tavily.com/search, Bearer key, basic=1 credit
+  if (env.TAVILY_API_KEY && Date.now() >= (searchCooldownUntil.get('Tavily') || 0)
+      && await searchDailyCap(env, 'tavily', 30)) {
+    try {
+      const r = await fetch('https://api.tavily.com/search', {
+        method: 'POST', signal: AbortSignal.timeout(8000),
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.TAVILY_API_KEY },
+        body: JSON.stringify({ query: q, search_depth: 'basic', max_results: 5, include_answer: true }),
+      });
+      if (r.ok) {
+        const j: any = await r.json().catch(() => null);
+        const rows = (j?.results || []).map((x: any) => ({ title: x.title, content: x.content, url: x.url }));
+        const out = fmtSearchResults([{ title: 'Answer', content: j?.answer || '', url: '' }, ...rows]);
+        if (out) { console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'Tavily', ok: true, results: rows.length })); return save(out); }
+      } else {
+        if (r.status === 429 || r.status >= 500) searchCooldownUntil.set('Tavily', Date.now() + 3600000);
+        console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'Tavily', ok: false, status: r.status }));
+      }
+    } catch (e: any) { console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'Tavily', ok: false, error: e.name })); }
+  }
+  // Exa: POST https://api.exa.ai/search, x-api-key, lite type
+  if (env.EXA_API_KEY && Date.now() >= (searchCooldownUntil.get('Exa') || 0)
+      && await searchDailyCap(env, 'exa', 80)) {
+    try {
+      const r = await fetch('https://api.exa.ai/search', {
+        method: 'POST', signal: AbortSignal.timeout(8000),
+        headers: { 'Content-Type': 'application/json', 'x-api-key': env.EXA_API_KEY },
+        body: JSON.stringify({ query: q, type: 'lite', numResults: 5, contents: { highlights: true } }),
+      });
+      if (r.ok) {
+        const j: any = await r.json().catch(() => null);
+        const rows = (j?.results || []).map((x: any) => ({
+          title: x.title, url: x.url,
+          content: (x.highlights || []).join(' ') || x.text || x.summary || '',
+        }));
+        const out = fmtSearchResults(rows);
+        if (out) { console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'Exa', ok: true, results: rows.length })); return save(out); }
+      } else {
+        if (r.status === 429 || r.status >= 500) searchCooldownUntil.set('Exa', Date.now() + 3600000);
+        console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'Exa', ok: false, status: r.status }));
+      }
+    } catch (e: any) { console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'Exa', ok: false, error: e.name })); }
+  }
+  // DuckDuckGo instant answer, last free fallback
+  try {
+    const r = await fetch('https://api.duckduckgo.com/?q=' + encodeURIComponent(q) + '&format=json&no_html=1&skip_disambig=1', { signal: AbortSignal.timeout(8000) });
+    const j: any = await r.json().catch(() => null);
+    const out = [j?.AbstractText, ...((j?.RelatedTopics || []).slice(0, 3).map((x: any) => x.Text))]
+      .filter(Boolean).join(' | ').slice(0, 1200);
+    if (out) { console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'DuckDuckGo', ok: true })); return save(out); }
+  } catch {}
+  console.log('WEB_SEARCH ' + JSON.stringify({ provider: 'none', ok: false }));
+  return '';
+}
 
 // Context/session capacity test (Ira 2026-12-21): synthetic history only,
 // needle recall at start, no personal data, keys never returned.
 async function modelContextTest(env: Env, providerName: string, messageCount: number, charsPerMessage: number) {
   const providers: Record<string, any> = {
     SubQ: { url: 'https://api.subq.ai/v1/chat/completions', key: env.SUBQ_API_KEY, model: 'subq-savant-latest', headers: {}, timeout: 60000, extra: {} },
+    DL: { url: 'https://api.dl.new/v1/chat/completions', key: env.DL_API_KEY, model: env.DL_MODEL || 'deepseek/deepseek-v4.1-flash-1214', headers: {}, timeout: 60000, extra: {} },
     Enrai: { url: 'https://enrai.web.id/v1/chat/completions', key: env.ENRAI_API_KEY, model: 'GLM 5.2', headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 60000, extra: {} },
     Zai: { url: 'https://api.z.ai/api/paas/v4/chat/completions', key: env.ZAI_API_KEY, model: 'glm-4.5-flash', headers: {}, timeout: 60000, extra: { thinking: { type: 'disabled' } } },
   };
@@ -2426,7 +2519,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handlePrivacyRequest, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
@@ -3416,7 +3509,7 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContextLike) {
     const url = new URL(req.url);
     if (url.pathname === '/health') { await loadFbRestriction(env);
-      return Response.json({ ok: true, service: 'kacher-seba-messenger', otp_enabled: otpEnabled(env), telegram_configured: telegramConfigured(env),
+      return Response.json({ ok: true, service: 'kacher-seba-messenger', otp_enabled: otpEnabled(env), telegram_configured: telegramConfigured(env), dl_configured: !!env.DL_API_KEY, tavily_configured: !!env.TAVILY_API_KEY, exa_configured: !!env.EXA_API_KEY,
         fb_restriction: fbRestrictionState() }); }
 
     if (url.pathname === '/admin/messenger-profile' && (req.method === 'POST' || req.method === 'GET')) {
@@ -3614,6 +3707,17 @@ export default {
       const out = [];
       for (const r of (open.results || [])) out.push({ request_id: r.id, notified: await notifyProvidersForRequest(env, r.id) });
       return Response.json({ ok: true, results: out });
+    }
+    if (url.pathname === '/admin/web-search-test' && req.method === 'POST') {
+      const auth = req.headers.get('authorization') || '';
+      if (!env.SYNC_TOKEN || !timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN)) return new Response('Forbidden', { status: 403 });
+      let body: any = {}; try { body = await req.json(); } catch {}
+      const q = cleanSearchQuery(String(body.query || ''));
+      const t0 = Date.now();
+      const result = q ? await webSearch(env, q) : '';
+      return Response.json({ ok: !!result, query: q, latency_ms: Date.now() - t0,
+        tavily_configured: !!env.TAVILY_API_KEY, exa_configured: !!env.EXA_API_KEY,
+        dl_configured: !!env.DL_API_KEY, result });
     }
     if (url.pathname === '/admin/telegram-setup' && req.method === 'POST') {
       // One-time/refresh: setWebhook with secret + report bot identity.
