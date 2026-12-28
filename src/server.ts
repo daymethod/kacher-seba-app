@@ -257,6 +257,10 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
     PAGE_ACCESS_TOKEN: process.env.PAGE_ACCESS_TOKEN,
     APP_SECRET: process.env.APP_SECRET,
     SUBQ_API_KEY: process.env.SUBQ_API_KEY,
+    DL_API_KEY: process.env.DL_API_KEY,
+    DL_MODEL: process.env.DL_MODEL,
+    TAVILY_API_KEY: process.env.TAVILY_API_KEY,
+    EXA_API_KEY: process.env.EXA_API_KEY,
     ENRAI_API_KEY: process.env.ENRAI_API_KEY,
     ZAI_API_KEY: process.env.ZAI_API_KEY,
     SMS_API_KEY: process.env.SMS_API_KEY,
@@ -285,7 +289,7 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
           dbOk = true;
         } catch (e: any) { console.log('health db fail', e.message); }
         res.writeHead(dbOk ? 200 : 503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: dbOk, service: 'kacher-seba-messenger', db: dbOk ? 'ok' : 'fail', otp_enabled: !['false','0','off','no'].includes(String(env.OTP_ENABLED ?? 'true').trim().toLowerCase()), telegram_configured: !!env.TELEGRAM_BOT_TOKEN }));
+        res.end(JSON.stringify({ ok: dbOk, service: 'kacher-seba-messenger', db: dbOk ? 'ok' : 'fail', otp_enabled: !['false','0','off','no'].includes(String(env.OTP_ENABLED ?? 'true').trim().toLowerCase()), telegram_configured: !!env.TELEGRAM_BOT_TOKEN, dl_configured: !!env.DL_API_KEY, tavily_configured: !!env.TAVILY_API_KEY, exa_configured: !!env.EXA_API_KEY }));
         return;
       }
       // Protected old-SQLite download: backup must live on Muse computer,
