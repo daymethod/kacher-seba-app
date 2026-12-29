@@ -1986,7 +1986,7 @@ async function ensureMatches(env: Env) {
     informed_at TEXT NOT NULL, provider_response TEXT, mobile_released_at TEXT,
     charge_required INTEGER NOT NULL DEFAULT 0, message_id TEXT,
     UNIQUE(request_id, provider_id))`).run();
-  for(const col of ['provider_called_at TEXT','customer_confirmed_call_at TEXT','call_conflict INTEGER DEFAULT 0']){ try{ await env.DB.prepare('ALTER TABLE matches ADD COLUMN '+col).run(); }catch{} }
+  for(const col of ['provider_called_at TEXT','customer_confirmed_call_at TEXT','call_conflict INTEGER DEFAULT 0','call_hold_at TEXT','call_hold_reminded_at TEXT']){ try{ await env.DB.prepare('ALTER TABLE matches ADD COLUMN '+col).run(); }catch{} }
 }
 
 // Provider job-proposal buttons (Ira 2026-12-29): Telegram inline
@@ -2206,17 +2206,108 @@ async function notifyProvidersForRequest(env: Env, requestId: number, limit = 10
 }
 
 
+// Call-confirmation hold (Ira 2026-12-29): provider says customer
+// did not answer => confirm from the CUSTOMER whether the call was
+// made. Before the customer replies, NEVER switch to next provider.
+// Customer-response timeout: urgent 30 min, normal 2 hours, with one
+// reminder at the halfway point. Only on customer answer, or on
+// documented timeout expiry, may the no-call switch happen.
+const CALL_HOLD_TIMEOUT_MIN = { urgent: 30, normal: 120 };
+const CALL_HOLD_ASK_VARIANTS = [
+  'প্রোভাইডার জানিয়েছেন তিনি আপনাকে কল করেছিলেন, কিন্তু আপনি ফোন ধরেননি। আপনি কি কলটি পেয়েছিলেন? জানাবেন: কল এসেছিল ধরতে পারিনি / কোনো কল আসেনি / কথা হয়েছে।',
+  'প্রোভাইডার বলছেন তিনি কল দিয়েছিলেন, আপনি ধরেননি। সত্যিই কি কল এসেছিল? লিখুন: কল এসেছিল ধরতে পারিনি, অথবা কোনো কল আসেনি, অথবা কথা হয়েছে।',
+  'আপনার প্রোভাইডার জানিয়েছেন কল করে আপনাকে পাননি। আপনি কি সেই কলটি দেখেছেন? জানাবেন: কল এসেছিল ধরতে পারিনি / কোনো কল আসেনি / কথা হয়েছে।',
+];
+function callHoldAsk(matchId: number) {
+  return CALL_HOLD_ASK_VARIANTS[Math.abs(Number(matchId) || 0) % CALL_HOLD_ASK_VARIANTS.length];
+}
+async function switchNoCall(env: Env, m: any, customerPsid: string | null, reason: string) {
+  const now = new Date().toISOString();
+  await env.DB.prepare("UPDATE matches SET provider_response='no_call', call_hold_at=NULL WHERE id=?").bind(m.id).run();
+  await env.DB.prepare("UPDATE requests SET status='informed', updated_at=? WHERE id=? AND status='accepted'").bind(now, m.request_id).run();
+  const notified = await notifyProvidersForRequest(env, m.request_id, 1);
+  if (!notified) {
+    await env.DB.prepare("UPDATE requests SET status='accepted', updated_at=? WHERE id=?").bind(now, m.request_id).run();
+    if (m.provider_psid) await sendSmart(env, m.provider_psid, 'কাস্টমার জানিয়েছেন তিনি এখনো আপনার কল পাননি। অন্য প্রোভাইডার পাওয়া যায়নি, অনুগ্রহ করে এখনই কাস্টমারকে কল করে এখানে জানাবেন।');
+    if (customerPsid) await sendSmart(env, customerPsid, 'এই মুহূর্তে অন্য প্রোভাইডার পাওয়া যায়নি, তাই একই প্রোভাইডারকে আবার কল করতে বলা হয়েছে।');
+    return false;
+  }
+  if (customerPsid) await sendSmart(env, customerPsid, reason);
+  return true;
+}
 async function handleCallConfirmation(env: Env, psid: string, text: string){
  if(!env.DB) return false; await ensureMatches(env);
- const m=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,r.details,mt.provider_called_at,mt.customer_confirmed_call_at,p.psid AS provider_psid,c.psid AS customer_psid FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND (p.psid=? OR c.psid=?) ORDER BY mt.mobile_released_at DESC LIMIT 1`).bind(psid,psid).first();
+ const m=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,r.details,r.urgency,mt.provider_called_at,mt.customer_confirmed_call_at,mt.call_hold_at,mt.call_hold_reminded_at,p.psid AS provider_psid,c.psid AS customer_psid FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND (p.psid=? OR c.psid=?) ORDER BY mt.mobile_released_at DESC LIMIT 1`).bind(psid,psid).first();
  if(!m) return false;
  const isProvider=m.provider_psid===psid;
- const q=(isProvider?'Reply only yes, no, or unclear: does provider say they called the customer?':'Reply only yes, no, or unclear: does customer say provider called them?')+' A greeting, question, thanks or any message not about the phone call is unclear.';
- const ans=String(await callAI(env,[{role:'system',content:q},{role:'user',content:String(text||'')}])||'').toLowerCase();
- if(!/^(yes|no)\b/.test(ans.trim())) return false;
+ const t=String(text||'');
  const now=new Date().toISOString();
- if(ans.trim().startsWith('yes')){
-   await env.DB.prepare(isProvider?"UPDATE matches SET provider_called_at=? WHERE id=?":"UPDATE matches SET customer_confirmed_call_at=? WHERE id=?").bind(now,m.id).run();
+ // Provider: customer did not answer -> HOLD, ask customer, no switch.
+ if(isProvider && /(কল|ফোন)[^।\n]{0,30}(ধরেনি|ধরছে না|ধরলো না|ধরলেন না|রিসিভ করেনি|রিসিভ করছে না|উত্তর দেননি|উত্তর দিচ্ছে না)|ধরেনি|রিসিভ করেনি|did ?n[o']t answer|no answer/i.test(t)){
+   if(m.call_hold_at){
+     await send(env,psid,'কাস্টমারের উত্তরের অপেক্ষা করা হচ্ছে। তিনি নিশ্চিত না করা পর্যন্ত অন্য প্রোভাইডার ধরা হবে না, উত্তর এলেই আপনাকে জানানো হবে।');
+     return true;
+   }
+   await env.DB.prepare("UPDATE matches SET provider_called_at=?, call_hold_at=?, call_hold_reminded_at=NULL WHERE id=?").bind(now,now,m.id).run();
+   await send(env,psid,'ঠিক আছে। কাস্টমারের কাছ থেকে নিশ্চিত হচ্ছি কলটি তিনি পেয়েছিলেন কিনা। তিনি উত্তর না দেওয়া পর্যন্ত এই কাজটি আপনার কাছেই থাকবে, অন্য প্রোভাইডার ধরা হবে না।');
+   if(m.customer_psid) await send(env,m.customer_psid,callHoldAsk(m.id));
+   return true;
+ }
+ // Customer answering a hold: missed / nocall / spoke (deterministic first).
+ if(!isProvider && m.call_hold_at){
+   let verdict: string | null = null;
+   if(/ধরতে পারিনি|ধরতে পারলাম না|কল এসেছিল|কল দিয়েছিল|মিসড কল|missed/i.test(t)) verdict='missed';
+   else if(/কোনো কল আসেনি|কল আসেনি|কল হয়নি|কল পাইনি|কল করেনি|কল দেয়নি|no call/i.test(t)) verdict='nocall';
+   else if(/কথা হয়েছে|কল পেয়েছি|কল ধরেছি|হ্যাঁ/i.test(t)) verdict='spoke';
+   if(!verdict){
+     const out=String(await callAI(env,[{role:'system',content:'Reply only missed, nocall, spoke, or unclear: customer was asked if provider called but they did not answer. missed = call came but could not pick up; nocall = no call came; spoke = they talked.'},{role:'user',content:t}])||'').toLowerCase().trim();
+     if(/^(missed|nocall|spoke)\b/.test(out)) verdict=out.split(/\s/)[0];
+   }
+   if(!verdict) return false;
+   if(verdict==='missed'){
+     // Call was made, customer missed it: SAME provider retries.
+     await env.DB.prepare("UPDATE matches SET call_hold_at=NULL, call_hold_reminded_at=NULL, provider_called_at=NULL, customer_confirmed_call_at=NULL, mobile_released_at=? WHERE id=?").bind(now,m.id).run();
+     if(env.STATE){ try{ await env.STATE.delete('callask:'+m.id); await env.STATE.delete('callswitch:'+m.id); }catch{} }
+     await send(env,psid,'ধন্যবাদ জানানোর জন্য। একই প্রোভাইডারকে আবার কল করতে বলা হয়েছে, অনুগ্রহ করে ফোনের কাছে থাকবেন।');
+     if(m.provider_psid) await send(env,m.provider_psid,'কাস্টমার নিশ্চিত করেছেন আপনার কল এসেছিল, তিনি ধরতে পারেননি। অনুগ্রহ করে আবার কল করে এখানে আপডেট জানাবেন।');
+     return true;
+   }
+   if(verdict==='nocall'){
+     await env.DB.prepare("UPDATE matches SET call_conflict=1, call_hold_at=NULL WHERE id=?").bind(m.id).run();
+     const ageMin=m.mobile_released_at?(Date.now()-new Date(m.mobile_released_at).getTime())/60000:999;
+     const limit=(m.urgency==='urgent'||await isUrgentAI(env,m.details))?5:15;
+     if(ageMin<limit){
+       if(m.provider_psid) await send(env,m.provider_psid,'কাস্টমার জানিয়েছেন তিনি কোনো কল পাননি। অনুগ্রহ করে এখনই সত্যিই কল করে এখানে জানাবেন।');
+       await send(env,psid,'ধন্যবাদ। প্রোভাইডারকে এখনই কল করতে বলা হয়েছে, একটু অপেক্ষা করুন।');
+     } else {
+       await switchNoCall(env,m,psid,'দুঃখিত। আমরা অন্য প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।');
+     }
+     return true;
+   }
+   // spoke: fall through to yes handling below with hold cleared.
+   await env.DB.prepare("UPDATE matches SET call_hold_at=NULL, call_hold_reminded_at=NULL WHERE id=?").bind(m.id).run();
+   await env.DB.prepare("UPDATE matches SET customer_confirmed_call_at=? WHERE id=?").bind(now,m.id).run();
+   await send(env,psid,'ধন্যবাদ, জানানোর জন্য।');
+   if(m.provider_psid) await send(env,m.provider_psid,'কাস্টমার জানিয়েছেন তিনি আপনার কল পেয়েছেন। ধন্যবাদ।');
+   if(env.STATE){
+     await env.STATE.put('placeactual:'+psid, JSON.stringify({request_id:m.request_id, allowed:Object.keys(PLACE_BN)}), {expirationTtl:60*60*24*30});
+     const list=Object.keys(PLACE_BN).map((c,i)=>(i+1)+'. '+PLACE_BN[c]).join('\n');
+     await send(env,psid,'সেবাটা কোথায় হয়েছে বা হবে? নম্বর লিখুন:\n'+list);
+   }
+   return true;
+ }
+ const q=(isProvider?'Reply only yes, no, noanswer, or unclear: does provider say they called the customer? noanswer = provider called but customer did not answer/pick up.':'Reply only yes, no, or unclear: does customer say provider called them?')+' A greeting, question, thanks or any message not about the phone call is unclear.';
+ const ans=String(await callAI(env,[{role:'system',content:q},{role:'user',content:t}])||'').toLowerCase().trim();
+ if(isProvider && /^noanswer\b/.test(ans)){
+   if(m.call_hold_at){ await send(env,psid,'কাস্টমারের উত্তরের অপেক্ষা করা হচ্ছে। তিনি নিশ্চিত না করা পর্যন্ত অন্য প্রোভাইডার ধরা হবে না।'); return true; }
+   await env.DB.prepare("UPDATE matches SET provider_called_at=?, call_hold_at=?, call_hold_reminded_at=NULL WHERE id=?").bind(now,now,m.id).run();
+   await send(env,psid,'ঠিক আছে। কাস্টমারের কাছ থেকে নিশ্চিত হচ্ছি কলটি তিনি পেয়েছিলেন কিনা। তিনি উত্তর না দেওয়া পর্যন্ত এই কাজটি আপনার কাছেই থাকবে।');
+   if(m.customer_psid) await send(env,m.customer_psid,callHoldAsk(m.id));
+   return true;
+ }
+ if(!/^(yes|no)\b/.test(ans)) return false;
+ if(ans.startsWith('yes')){
+   await env.DB.prepare(isProvider?"UPDATE matches SET provider_called_at=? WHERE id=?":"UPDATE matches SET customer_confirmed_call_at=?, call_hold_at=NULL WHERE id=?").bind(now,m.id).run();
    await send(env,psid,'ধন্যবাদ, জানানোর জন্য।');
    const other=isProvider?m.customer_psid:m.provider_psid;
    if(other) await send(env,other,isProvider?'প্রোভাইডার জানিয়েছেন তিনি আপনাকে কল করেছেন। আপনি কি কলটি পেয়েছেন? জানাবেন।':'কাস্টমার জানিয়েছেন তিনি আপনার কল পেয়েছেন। ধন্যবাদ।');
@@ -2228,19 +2319,11 @@ async function handleCallConfirmation(env: Env, psid: string, text: string){
  } else {
    await env.DB.prepare("UPDATE matches SET call_conflict=1 WHERE id=?").bind(m.id).run();
    if(isProvider){ await send(env,psid,'ঠিক আছে, অনুগ্রহ করে এখনই কাস্টমারকে কল করে এখানে জানাবেন।'); }
-   else if(m.mobile_released_at && (Date.now()-new Date(m.mobile_released_at).getTime())/60000 < ((await isUrgentAI(env,m.details))?5:15)){
+   else if(m.mobile_released_at && (Date.now()-new Date(m.mobile_released_at).getTime())/60000 < ((m.urgency==='urgent'||await isUrgentAI(env,m.details))?5:15)){
      await send(env,psid,'প্রোভাইডারকে কল করার জন্য একটু সময় দিন। নির্ধারিত সময়ের মধ্যে কল না পেলে আমরা অন্য প্রোভাইডারের কাছে প্রস্তাব পাঠাবো।');
    }
    else{
-     await env.DB.prepare("UPDATE matches SET provider_response='no_call' WHERE id=?").bind(m.id).run();
-     await env.DB.prepare("UPDATE requests SET status='informed', updated_at=? WHERE id=?").bind(now,m.request_id).run();
-     await send(env,psid,'দুঃখিত। আমরা অন্য প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।');
-     const notified=await notifyProvidersForRequest(env,m.request_id,1);
-     if(!notified){
-       await env.DB.prepare("UPDATE requests SET status='accepted', updated_at=? WHERE id=?").bind(now,m.request_id).run();
-       if(m.provider_psid) await send(env,m.provider_psid,'কাস্টমার জানিয়েছেন তিনি এখনো আপনার কল পাননি। অন্য প্রোভাইডার পাওয়া যায়নি, অনুগ্রহ করে এখনই কাস্টমারকে কল করে এখানে জানাবেন।');
-       await send(env,psid,'এই মুহূর্তে অন্য প্রোভাইডার পাওয়া যায়নি, তাই একই প্রোভাইডারকে আবার কল করতে বলা হয়েছে।');
-     }
+     await switchNoCall(env,m,psid,'দুঃখিত। আমরা অন্য প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।');
    }
  }
  return true;
@@ -2831,9 +2914,25 @@ async function isUrgentAI(env: Env, t: unknown){ const key=String(t||'').slice(0
 
 async function callFollowUp(env: Env){
  if(!env.DB) return 0; await ensureMatches(env);
- const rows=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,mt.provider_called_at,mt.customer_confirmed_call_at,r.details,r.urgency,p.psid AS provider_psid,c.psid AS customer_psid FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND mt.mobile_released_at IS NOT NULL AND (mt.provider_called_at IS NULL OR mt.customer_confirmed_call_at IS NULL)`).all();
+ const rows=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,mt.provider_called_at,mt.customer_confirmed_call_at,mt.call_hold_at,mt.call_hold_reminded_at,r.details,r.urgency,p.psid AS provider_psid,c.psid AS customer_psid FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND mt.mobile_released_at IS NOT NULL AND (mt.provider_called_at IS NULL OR mt.customer_confirmed_call_at IS NULL OR mt.call_hold_at IS NOT NULL)`).all();
  let n=0; const now=Date.now();
  for(const m of (rows.results||[])){
+  // Call hold: customer has not answered yet => reminder once at
+  // halfway, switch ONLY after documented timeout expiry.
+  if(m.call_hold_at && !m.customer_confirmed_call_at){
+    const holdAge=(now-new Date(m.call_hold_at).getTime())/60000;
+    const holdLimit=(m.urgency==='urgent'||await isUrgentAI(env,m.details))?CALL_HOLD_TIMEOUT_MIN.urgent:CALL_HOLD_TIMEOUT_MIN.normal;
+    if(holdAge>=holdLimit){
+      await switchNoCall(env,m,m.customer_psid,'দুঃখিত, প্রোভাইডারের কল সম্পর্কে আপনার উত্তর পাওয়া যায়নি, তাই আমরা অন্য প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি। কেউ রাজি হলেই আপনাকে জানাবো।');
+      n++; continue;
+    }
+    if(holdAge>=holdLimit/2 && !m.call_hold_reminded_at){
+      await env.DB.prepare("UPDATE matches SET call_hold_reminded_at=? WHERE id=?").bind(new Date(now).toISOString(),m.id).run();
+      if(m.customer_psid) await sendSmart(env,m.customer_psid,'মনে করিয়ে দিচ্ছি: প্রোভাইডার জানিয়েছেন তিনি কল করেছিলেন কিন্তু আপনি ধরেননি। কলটি কি এসেছিল? জানাবেন: কল এসেছিল ধরতে পারিনি / কোনো কল আসেনি / কথা হয়েছে। উত্তর না পেলে অন্য প্রোভাইডারের কাছে প্রস্তাব পাঠানো হবে।');
+      n++;
+    }
+    continue;
+  }
   const age=(now-new Date(m.mobile_released_at).getTime())/60000; if(age<5) continue;
   const limit=(m.urgency==='urgent'||await isUrgentAI(env,m.details))?5:15; if(age<limit) continue;
   const key='callask:'+m.id;
@@ -3034,7 +3133,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
