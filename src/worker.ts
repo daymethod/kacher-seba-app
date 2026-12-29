@@ -2249,6 +2249,39 @@ async function handleProviderAccept(env: Env, psid: string, text: string) {
   const r = await handleJobDecision(env, psid, text);
   return r.handled;
 }
+// Ira 2026-12-29: on accept, provider must be told to update us
+// after calling the customer. Dynamic rotating wording, with a
+// deterministic guarantee: ensureAcceptUpdateLine appends the line
+// if a built/AI message ever misses it.
+const ACCEPT_UPDATE_LINES = [
+  'কাস্টমারকে কল দিয়ে কথা বলার পর আমাকে আপডেট জানাবেন।',
+  'কাস্টমারের সঙ্গে ফোনে কথা হয়ে গেলে এখানে আপডেট জানাবেন।',
+  'কল করে কথা বলার পর কী ঠিক হলো, আমাকে জানিয়ে দেবেন।',
+  'কাস্টমারকে ফোন করার পর আপডেটটা এখানে জানাবেন।',
+];
+function acceptUpdateLine(seed: number) {
+  return ACCEPT_UPDATE_LINES[Math.abs(Number(seed) || 0) % ACCEPT_UPDATE_LINES.length];
+}
+function ensureAcceptUpdateLine(text: string, seed: number) {
+  const t = String(text || '');
+  if (/কল|ফোন/.test(t) && /আপডেট|জানাবেন|জানিয়ে/.test(t)) return t;
+  return t.replace(/\s+$/, '') + '\n' + acceptUpdateLine(seed);
+}
+function acceptProviderMessage(m: any) {
+  const addr = [m.address, m.area, m.upazila, m.district].filter(Boolean).join(', ');
+  const base = 'ধন্যবাদ। কাস্টমারের তথ্য:\nনাম: ' + m.customer_name + '\nমোবাইল: ' + m.customer_mobile + '\nঠিকানা: ' + addr + '\nঅনুগ্রহ করে কাস্টমারকে ফোন করে কাজের সময় ঠিক করে নিন।';
+  return ensureAcceptUpdateLine(base, m.match_id || m.request_id);
+}
+function acceptCustomerMessage(m: any) {
+  const paddr = [m.provider_address, m.provider_area, m.provider_upazila, m.provider_district].filter(Boolean).join(', ');
+  const callLines = [
+    'তিনি শীঘ্রই আপনাকে ফোন করে কাজের সময় ঠিক করে নেবেন।',
+    'প্রোভাইডার আপনাকে কল করে কথা বলবেন, অনুগ্রহ করে ফোনের কাছে থাকবেন।',
+    'তিনি আপনাকে কল দেবেন, কথা বলে সময় ঠিক করে নেবেন।',
+  ];
+  const line = callLines[Math.abs(Number(m.match_id || m.request_id) || 0) % callLines.length];
+  return 'সুখবর! একজন প্রোভাইডার আপনার কাজটি করতে রাজি হয়েছেন।\nপ্রোভাইডারের নাম: ' + m.provider_name + '\nঠিকানা: ' + paddr + '\n' + line;
+}
 // Accept/decline, by button (job:a|d:match:request) or by text.
 // Returns outcome for the Telegram callback toast. Ownership: the
 // match must belong to the tapping/writing psid. Duplicate taps,
@@ -2337,8 +2370,7 @@ async function handleJobDecision(env: Env, psid: string, text: string): Promise<
     await send(env, psid, lateMsg);
     return { handled: true, outcome: 'late', toast: 'কাজটি অন্য প্রোভাইডার নিয়েছেন।' };
   }
-  const addr = [m.address, m.area, m.upazila, m.district].filter(Boolean).join(', ');
-  const provSent = await sendSmart(env, psid, 'ধন্যবাদ। কাস্টমারের তথ্য:\nনাম: ' + m.customer_name + '\nমোবাইল: ' + m.customer_mobile + '\nঠিকানা: ' + addr + '\nঅনুগ্রহ করে কাস্টমারকে ফোন করে কাজের সময় ঠিক করে নিন।');
+  const provSent = await sendSmart(env, psid, acceptProviderMessage(m));
   if (!provSent || !provSent.ok) {
     // Mobile never reached provider: reopen, do not mark released,
     // do not retire other proposals.
@@ -2351,8 +2383,7 @@ async function handleJobDecision(env: Env, psid: string, text: string): Promise<
   // Taken: delete/edit every other informed provider's proposal so no
   // late accept tap remains; accepter's own proposal also retired.
   await retireProposalMessages(env, m.request_id, {});
-  const paddr = [m.provider_address, m.provider_area, m.provider_upazila, m.provider_district].filter(Boolean).join(', ');
-  if (m.customer_psid) await sendSmart(env, m.customer_psid, 'সুখবর! একজন প্রোভাইডার আপনার কাজটি করতে রাজি হয়েছেন।\nপ্রোভাইডারের নাম: ' + m.provider_name + '\nঠিকানা: ' + paddr + '\nতিনি শীঘ্রই আপনাকে ফোন করে কাজের সময় ঠিক করে নেবেন।');
+  if (m.customer_psid) await sendSmart(env, m.customer_psid, acceptCustomerMessage(m));
   return { handled: true, outcome: 'accepted', toast: 'ধন্যবাদ, কাজটি আপনার।' };
 }
 
@@ -3003,7 +3034,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
