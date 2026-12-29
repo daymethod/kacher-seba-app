@@ -190,6 +190,12 @@ async function setTgKeyboardState(env: Env, psid: string, state: 'contact' | 'do
   }
   if (env.STATE) { try { await env.STATE.put('tgkb:' + psid, state, { expirationTtl: 60 * 60 * 24 * 365 }); } catch {} }
 }
+async function forceTgContactKeyboard(env: Env, psid: string) {
+  if (!isTelegramPsid(psid)) return;
+  telegramKeyboardDonePsids.delete(psid); telegramRemoveKeyboardNext.delete(psid);
+  telegramContactKeyboardPsids.add(psid);
+  if (env.STATE) { try { await env.STATE.put('tgkb:' + psid, 'contact', { expirationTtl: 60 * 60 * 24 * 365 }); } catch {} }
+}
 async function telegramKeyboardMarkup(env: Env, psid: string, explicit?: Row): Promise<Row | undefined> {
   if (explicit) return explicit;
   if (telegramRemoveKeyboardNext.has(psid)) return { remove_keyboard: true };
@@ -1829,7 +1835,7 @@ ADDRESS: Verify district, thana, and এলাকা/গ্রাম fit togethe
 
 CONVERSATION RULES: The latest service request is the active one; do not bring up old services, and first acknowledge the new request. Answer the user's real question first, then ask for remaining required information. Do not ask again for a preference already stated, such as which district or what kind of job. Do not forget the service/context from earlier discussion and ask the service type again if the function data or the last 20 messages contain it. Do not say only "information saved" every time; when information is complete, clearly say in Bangla that registration is complete (রেজিস্ট্রেশন সম্পূর্ণ হয়েছে) and what the next step is; do not ask again for a service area, thana, or any other information the user already gave. If the user is angry or complains, calmly express sorrow. If asked which model you are, say you are the কাছের সেবা assistant; never name a model and never claim to be human.
 
-USER CHOICES: A user may cancel registration (রেজিস্ট্রেশন বাতিল করুন), delete all data (আমার তথ্য মুছে দিন), or stop notifications (নোটিফিকেশন বন্ধ করুন). The system typed-text confirmation handles these; never claim you did it yourself and never discourage or argue. Do not mention these proactively; only if the user asks or wants to stop, give the exact phrase to write.
+USER CHOICES: A user may cancel registration (রেজিস্ট্রেশন বাতিল করুন), delete all data (আমার তথ্য মুছে দিন), or stop notifications (নোটিফিকেশন বন্ধ করুন). The system typed-text confirmation handles these; never claim you did it yourself and never discourage or argue. Do not mention these proactively; only if the user asks or wants to stop, give the exact phrase to write. NUMBER CHANGE: changing/updating/adding a mobile number always requires SMS OTP verification of the NEW typed number before it is saved; only own contact-share button is verified without OTP. Never claim a typed new number is saved before OTP succeeds.
 FREE SERVICE: Registration and service are completely free now; no fee, app, or WhatsApp is needed now. If a charge is ever introduced in future, it will be told clearly before the customer/provider accepts; never collect payment without that prior notice. If asked about fees, say this clearly.
 
 UNKNOWN OPERATIONAL INFORMATION: If you do not know an operational fact (price/পারিশ্রমিক, timing, policy, availability, office process), do not guess or invent it. Say in Bangla that you will check and inform them; the system emails Ira about unknown operational questions. Never promise a time or amount you do not know.
@@ -1856,7 +1862,7 @@ function systemPromptFor(env: Env, psid?: string): string {
       .replace(MSG_WORK_LINE, TG_WORK_LINE)
       .replace('known terms such as OTP, SMS, WhatsApp, Facebook, Messenger',
         'known terms such as OTP, SMS, WhatsApp, Telegram');
-    prompt += '\n\nTELEGRAM MOBILE VERIFICATION (Ira 2026-12-29): If the user shares their own mobile via the contact button, it is verified and no OTP code is needed. If they type the mobile number manually, SMS OTP verification is required before registration completes; the system sends the code and checks the code deterministically, so never ask the user to repeat a code you cannot see, never write a code back, and never say registration is complete before verification succeeds. If code SMS cannot be sent, say registration is not complete yet and they may retry or share their own number with the contact button.';
+    prompt += '\n\nTELEGRAM MOBILE VERIFICATION (Ira 2026-12-29): If the user shares their own mobile via the contact button, it is verified and no OTP code is needed. If they type the mobile number manually, SMS OTP verification is required before registration completes; the system sends the code and checks the code deterministically, so never ask the user to repeat a code you cannot see, never write a code back, and never say registration is complete before verification succeeds. If code SMS cannot be sent, say registration is not complete yet and they may retry or share their own number with the contact button. Same rule for changing/updating/adding a number: typed new number needs OTP to that new number before saving; own contact-share needs no OTP.';
   }
   return prompt;
 }
@@ -1986,7 +1992,7 @@ async function ensureMatches(env: Env) {
     informed_at TEXT NOT NULL, provider_response TEXT, mobile_released_at TEXT,
     charge_required INTEGER NOT NULL DEFAULT 0, message_id TEXT,
     UNIQUE(request_id, provider_id))`).run();
-  for(const col of ['provider_called_at TEXT','customer_confirmed_call_at TEXT','call_conflict INTEGER DEFAULT 0','call_hold_at TEXT','call_hold_reminded_at TEXT']){ try{ await env.DB.prepare('ALTER TABLE matches ADD COLUMN '+col).run(); }catch{} }
+  for(const col of ['provider_called_at TEXT','customer_confirmed_call_at TEXT','call_conflict INTEGER DEFAULT 0','call_hold_at TEXT','call_hold_reminded_at TEXT','number_hold_at TEXT','number_hold_reminded_at TEXT']){ try{ await env.DB.prepare('ALTER TABLE matches ADD COLUMN '+col).run(); }catch{} }
 }
 
 // Provider job-proposal buttons (Ira 2026-12-29): Telegram inline
@@ -2221,9 +2227,35 @@ const CALL_HOLD_ASK_VARIANTS = [
 function callHoldAsk(matchId: number) {
   return CALL_HOLD_ASK_VARIANTS[Math.abs(Number(matchId) || 0) % CALL_HOLD_ASK_VARIANTS.length];
 }
+// Number-off/wrong hold (Ira 2026-12-29): provider says customer
+// number বন্ধ/ভুল => confirm from customer first, NEVER switch
+// before customer answer. Correct number => same provider retries.
+// New typed number => SMS OTP to NEW number first (Ira 2026-12-29),
+// DB update + send only to accepter ONLY after correct code;
+// own contact-share => immediate, no OTP. Wrong/expired: hold kept. Reminder halfway, timeout urgent30m/normal2h then switch.
+const NUMBER_HOLD_ASK_VARIANTS = [
+  'প্রোভাইডার জানিয়েছেন আপনার মোবাইল নম্বরটি বন্ধ/ভুল বলছে, কল যাচ্ছে না। নম্বরটি কি ঠিক আছে? ঠিক থাকলে লিখুন: নম্বর ঠিক আছে। অন্য নম্বরে কল পেতে চাইলে সেই মোবাইল নম্বরটি লিখে পাঠান, নতুন নম্বরে যাচাই কোড যাবে; অথবা কন্টাক্ট বাটন চেপে নিজের নম্বর শেয়ার করুন, তাতে কোড লাগবে না।',
+  'প্রোভাইডার বলছেন আপনার নম্বরে কল যাচ্ছে না, নম্বর বন্ধ বা ভুল হতে পারে। নম্বর ঠিক থাকলে লিখুন: নম্বর ঠিক আছে। নতুন নম্বর থাকলে সেটি লিখে জানান, সেই নম্বরে যাচাই কোড পাঠানো হবে; কন্টাক্ট বাটনে নিজের নম্বর শেয়ার করলে কোড লাগবে না।',
+  'আপনার প্রোভাইডার জানিয়েছেন দেওয়া মোবাইল নম্বরটি বন্ধ/ভুল। অনুগ্রহ করে নিশ্চিত করুন: নম্বর ঠিক আছে লিখুন, অথবা সঠিক মোবাইল নম্বরটি লিখে পাঠান, নতুন নম্বরে যাচাই কোড যাবে; কন্টাক্ট বাটনে নিজের নম্বর শেয়ার করলে কোড লাগবে না।',
+];
+function numberHoldAsk(matchId: number) {
+  return NUMBER_HOLD_ASK_VARIANTS[Math.abs(Number(matchId) || 0) % NUMBER_HOLD_ASK_VARIANTS.length];
+}
+const NUMBER_OK_RETRY_VARIANTS = [
+  'কাস্টমার বলেছেন নম্বর ঠিক আছে, অনুগ্রহ করে আবার কল করুন এবং এখানে আপডেট জানাবেন।',
+  'কাস্টমার নিশ্চিত করেছেন তার মোবাইল নম্বরটি ঠিক আছে। অনুগ্রহ করে আবার কল করে এখানে আপডেট জানাবেন।',
+  'কাস্টমার জানিয়েছেন দেওয়া নম্বরটিই সঠিক, নম্বরে সমস্যা নেই। অনুগ্রহ করে আবার কল করুন, তারপর এখানে জানাবেন।',
+];
+function numberOkRetryMsg(matchId: number) { return NUMBER_OK_RETRY_VARIANTS[Math.abs(Number(matchId)||0)%NUMBER_OK_RETRY_VARIANTS.length]; }
+const CALL_MISSED_RETRY_VARIANTS = [
+  'কাস্টমার বলেছেন কল এসেছিল কিন্তু ধরতে পারেননি, অনুগ্রহ করে আবার কল করুন এবং এখানে আপডেট জানাবেন।',
+  'কাস্টমার নিশ্চিত করেছেন আপনার কল এসেছিল, তিনি তখন ধরতে পারেননি। অনুগ্রহ করে আবার কল করে এখানে জানাবেন।',
+  'কাস্টমার জানিয়েছেন কল এসেছিল, তিনি ধরতে পারেননি। অনুগ্রহ করে আবার কল করুন, তারপর এখানে আপডেট দেবেন।',
+];
+function callMissedRetryMsg(matchId: number) { return CALL_MISSED_RETRY_VARIANTS[Math.abs(Number(matchId)||0)%CALL_MISSED_RETRY_VARIANTS.length]; }
 async function switchNoCall(env: Env, m: any, customerPsid: string | null, reason: string) {
   const now = new Date().toISOString();
-  await env.DB.prepare("UPDATE matches SET provider_response='no_call', call_hold_at=NULL WHERE id=?").bind(m.id).run();
+  await env.DB.prepare("UPDATE matches SET provider_response='no_call', call_hold_at=NULL, number_hold_at=NULL WHERE id=?").bind(m.id).run();
   await env.DB.prepare("UPDATE requests SET status='informed', updated_at=? WHERE id=? AND status='accepted'").bind(now, m.request_id).run();
   const notified = await notifyProvidersForRequest(env, m.request_id, 1);
   if (!notified) {
@@ -2237,14 +2269,58 @@ async function switchNoCall(env: Env, m: any, customerPsid: string | null, reaso
 }
 async function handleCallConfirmation(env: Env, psid: string, text: string){
  if(!env.DB) return false; await ensureMatches(env);
- const m=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,r.details,r.urgency,mt.provider_called_at,mt.customer_confirmed_call_at,mt.call_hold_at,mt.call_hold_reminded_at,p.psid AS provider_psid,c.psid AS customer_psid FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND (p.psid=? OR c.psid=?) ORDER BY mt.mobile_released_at DESC LIMIT 1`).bind(psid,psid).first();
+ const m=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,r.details,r.urgency,mt.provider_called_at,mt.customer_confirmed_call_at,mt.call_hold_at,mt.call_hold_reminded_at,mt.number_hold_at,mt.number_hold_reminded_at,p.psid AS provider_psid,c.psid AS customer_psid,c.id AS customer_id,c.mobile AS customer_mobile FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND (p.psid=? OR c.psid=?) ORDER BY (mt.number_hold_at IS NOT NULL OR mt.call_hold_at IS NOT NULL) DESC, mt.mobile_released_at DESC LIMIT 1`).bind(psid,psid).first();
  if(!m) return false;
  const isProvider=m.provider_psid===psid;
  const t=String(text||'');
  const now=new Date().toISOString();
+ // Provider: customer number বন্ধ/ভুল -> HOLD, ask customer, no switch.
+ if(isProvider && /(নম্বর|নাম্বার|মোবাইল)[^।\n]{0,30}(বন্ধ|ভুল|যাচ্ছে না|পাচ্ছি না|অফ)|বন্ধ বলছে|ভুল নম্বর|wrong number|number (is )?(off|wrong|invalid)/i.test(t)){
+   if(m.number_hold_at || m.call_hold_at){
+     await send(env,psid,'কাস্টমারের উত্তরের অপেক্ষা করা হচ্ছে। তিনি নম্বর নিশ্চিত না করা পর্যন্ত অন্য প্রোভাইডার ধরা হবে না, উত্তর এলেই আপনাকে জানানো হবে।');
+     return true;
+   }
+   await env.DB.prepare("UPDATE matches SET provider_called_at=?, number_hold_at=?, number_hold_reminded_at=NULL WHERE id=?").bind(now,now,m.id).run();
+   await send(env,psid,'ঠিক আছে। কাস্টমারের কাছ থেকে নম্বরটি নিশ্চিত হচ্ছি। তিনি উত্তর না দেওয়া পর্যন্ত এই কাজটি আপনার কাছেই থাকবে, অন্য প্রোভাইডার ধরা হবে না।');
+   if(m.customer_psid) await send(env,m.customer_psid,numberHoldAsk(m.id));
+   return true;
+ }
+ // Customer answering a number hold: correct / new number.
+ if(!isProvider && m.number_hold_at){
+   const digits=bnDigits(t).replace(/[^0-9]/g,'');
+   let newMobile: string | null = null;
+   const mm=digits.match(/(?:880)?(01[3-9]\d{8})/);
+   if(mm) newMobile=mm[1];
+   const oldMobile='0'+normMobile(String(m.customer_mobile||'')).slice(3);
+   if(newMobile && newMobile!==oldMobile){
+     // Uniqueness caution: never take a number registered to someone else.
+     const clashC=await env.DB.prepare("SELECT id FROM customers WHERE mobile=? AND id<>?").bind(newMobile,m.customer_id).first().catch(()=>null);
+     const clashP=await env.DB.prepare("SELECT id FROM providers WHERE mobile=?").bind(newMobile).first().catch(()=>null);
+     if(clashC || clashP){
+       await send(env,psid,'দুঃখিত, এই মোবাইল নম্বরটি অন্য রেজিস্ট্রেশনে ব্যবহার করা আছে, তাই এটি নেওয়া যাচ্ছে না। আপনার নিজের অন্য সঠিক নম্বর থাকলে পাঠান, অথবা আগের নম্বর ঠিক থাকলে লিখুন: নম্বর ঠিক আছে।');
+       return true;
+     }
+     // Typed new number: OTP to NEW number first; DB/provider only
+     // after correct code. Hold kept meanwhile.
+     await startNumberChangeOtp(env, psid, newMobile, { kind: 'number_hold', match_id: m.id, request_id: m.request_id, customer_id: m.customer_id, provider_psid: m.provider_psid });
+     return true;
+   }
+   if(newMobile===oldMobile || /নম্বর ঠিক আছে|নাম্বার ঠিক আছে|ঠিক আছে.*নম্বর|সঠিক নম্বর|number is correct|correct number/i.test(t)){
+     await env.DB.prepare("UPDATE matches SET number_hold_at=NULL, number_hold_reminded_at=NULL, provider_called_at=NULL, customer_confirmed_call_at=NULL, mobile_released_at=? WHERE id=?").bind(now,m.id).run();
+     if(env.STATE){ try{ await env.STATE.delete('callask:'+m.id); await env.STATE.delete('callswitch:'+m.id); }catch{} }
+     await send(env,psid,'ধন্যবাদ নিশ্চিত করার জন্য। একই প্রোভাইডারকে আবার কল করতে বলা হয়েছে, অনুগ্রহ করে ফোন চালু রাখবেন ও ফোনের কাছে থাকবেন।');
+     if(m.provider_psid) await send(env,m.provider_psid,numberOkRetryMsg(m.id));
+     return true;
+   }
+   if(/01[3-9]/.test(digits) || digits.length>=10){
+     await send(env,psid,'দেওয়া মোবাইল নম্বরটি সঠিক মনে হচ্ছে না। অনুগ্রহ করে ১১ সংখ্যার সঠিক মোবাইল নম্বরটি আবার পাঠান, অথবা আগের নম্বর ঠিক থাকলে লিখুন: নম্বর ঠিক আছে।');
+     return true;
+   }
+   return false;
+ }
  // Provider: customer did not answer -> HOLD, ask customer, no switch.
  if(isProvider && /(কল|ফোন)[^।\n]{0,30}(ধরেনি|ধরছে না|ধরলো না|ধরলেন না|রিসিভ করেনি|রিসিভ করছে না|উত্তর দেননি|উত্তর দিচ্ছে না)|ধরেনি|রিসিভ করেনি|did ?n[o']t answer|no answer/i.test(t)){
-   if(m.call_hold_at){
+   if(m.call_hold_at || m.number_hold_at){
      await send(env,psid,'কাস্টমারের উত্তরের অপেক্ষা করা হচ্ছে। তিনি নিশ্চিত না করা পর্যন্ত অন্য প্রোভাইডার ধরা হবে না, উত্তর এলেই আপনাকে জানানো হবে।');
      return true;
    }
@@ -2269,7 +2345,7 @@ async function handleCallConfirmation(env: Env, psid: string, text: string){
      await env.DB.prepare("UPDATE matches SET call_hold_at=NULL, call_hold_reminded_at=NULL, provider_called_at=NULL, customer_confirmed_call_at=NULL, mobile_released_at=? WHERE id=?").bind(now,m.id).run();
      if(env.STATE){ try{ await env.STATE.delete('callask:'+m.id); await env.STATE.delete('callswitch:'+m.id); }catch{} }
      await send(env,psid,'ধন্যবাদ জানানোর জন্য। একই প্রোভাইডারকে আবার কল করতে বলা হয়েছে, অনুগ্রহ করে ফোনের কাছে থাকবেন।');
-     if(m.provider_psid) await send(env,m.provider_psid,'কাস্টমার নিশ্চিত করেছেন আপনার কল এসেছিল, তিনি ধরতে পারেননি। অনুগ্রহ করে আবার কল করে এখানে আপডেট জানাবেন।');
+     if(m.provider_psid) await send(env,m.provider_psid,callMissedRetryMsg(m.id));
      return true;
    }
    if(verdict==='nocall'){
@@ -2914,9 +2990,24 @@ async function isUrgentAI(env: Env, t: unknown){ const key=String(t||'').slice(0
 
 async function callFollowUp(env: Env){
  if(!env.DB) return 0; await ensureMatches(env);
- const rows=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,mt.provider_called_at,mt.customer_confirmed_call_at,mt.call_hold_at,mt.call_hold_reminded_at,r.details,r.urgency,p.psid AS provider_psid,c.psid AS customer_psid FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND mt.mobile_released_at IS NOT NULL AND (mt.provider_called_at IS NULL OR mt.customer_confirmed_call_at IS NULL OR mt.call_hold_at IS NOT NULL)`).all();
+ const rows=await env.DB.prepare(`SELECT mt.id,mt.request_id,mt.mobile_released_at,mt.provider_called_at,mt.customer_confirmed_call_at,mt.call_hold_at,mt.call_hold_reminded_at,mt.number_hold_at,mt.number_hold_reminded_at,r.details,r.urgency,p.psid AS provider_psid,c.psid AS customer_psid FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id WHERE r.status='accepted' AND mt.mobile_released_at IS NOT NULL AND (mt.provider_called_at IS NULL OR mt.customer_confirmed_call_at IS NULL OR mt.call_hold_at IS NOT NULL OR mt.number_hold_at IS NOT NULL)`).all();
  let n=0; const now=Date.now();
  for(const m of (rows.results||[])){
+  // Number hold: same rule, reminder halfway, switch only on expiry.
+  if(m.number_hold_at && !m.customer_confirmed_call_at){
+    const holdAge=(now-new Date(m.number_hold_at).getTime())/60000;
+    const holdLimit=(m.urgency==='urgent'||await isUrgentAI(env,m.details))?CALL_HOLD_TIMEOUT_MIN.urgent:CALL_HOLD_TIMEOUT_MIN.normal;
+    if(holdAge>=holdLimit){
+      await switchNoCall(env,m,m.customer_psid,'দুঃখিত, আপনার মোবাইল নম্বর সম্পর্কে উত্তর পাওয়া যায়নি, তাই আমরা অন্য প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি। কেউ রাজি হলেই আপনাকে জানাবো।');
+      n++; continue;
+    }
+    if(holdAge>=holdLimit/2 && !m.number_hold_reminded_at){
+      await env.DB.prepare("UPDATE matches SET number_hold_reminded_at=? WHERE id=?").bind(new Date(now).toISOString(),m.id).run();
+      if(m.customer_psid) await sendSmart(env,m.customer_psid,'মনে করিয়ে দিচ্ছি: প্রোভাইডার জানিয়েছেন আপনার মোবাইল নম্বরটি বন্ধ/ভুল বলছে। নম্বর ঠিক থাকলে লিখুন: নম্বর ঠিক আছে। নতুন নম্বর থাকলে সেটি পাঠান। উত্তর না পেলে অন্য প্রোভাইডারের কাছে প্রস্তাব পাঠানো হবে।');
+      n++;
+    }
+    continue;
+  }
   // Call hold: customer has not answered yet => reminder once at
   // halfway, switch ONLY after documented timeout expiry.
   if(m.call_hold_at && !m.customer_confirmed_call_at){
@@ -3133,7 +3224,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, numberHoldAsk, numberOkRetryMsg, callMissedRetryMsg, startNumberChangeOtp, applyNumberChange, handleNumberChangeRequest, handleNumberChangeOtpReply, handleContactNumberChange, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
@@ -3237,13 +3328,194 @@ async function handlePlaceAnswer(env: Env, psid: string, text: string) {
   return true;
 }
 
+// Number change/update/add (Ira 2026-12-29): ANY user changing,
+// updating or adding a mobile number must verify the NEW typed
+// number by SMS OTP before DB update; own contact-share button is
+// verified, no OTP. Other's contact rejected by caller. Applies to
+// number-hold new number, registration number change, adding number.
+async function numberClash(env: Env, psid: string, mobile: string, customerId?: number) {
+  if (!env.DB) return false;
+  const c = await env.DB.prepare("SELECT id,psid FROM customers WHERE mobile=?").bind(mobile).all().catch(() => ({ results: [] }));
+  for (const r of (c.results || [])) if (r.psid !== psid && Number(r.id) !== Number(customerId || 0)) return true;
+  const pr = await env.DB.prepare("SELECT id,psid FROM providers WHERE mobile=?").bind(mobile).all().catch(() => ({ results: [] }));
+  for (const r of (pr.results || [])) if (r.psid !== psid) return true;
+  return false;
+}
+async function applyNumberChange(env: Env, psid: string, mobileRaw: string, ctx: Row = {}, via = 'otp'): Promise<Row> {
+  const mobile = '0' + normMobile(mobileRaw).slice(3);
+  if (!/^01[3-9]\d{8}$/.test(mobile)) return { ok: false, status: 'invalid_mobile' };
+  if (await numberClash(env, psid, mobile, ctx.customer_id)) return { ok: false, status: 'clash' };
+  const now = new Date().toISOString();
+  let updated = 0;
+  if (env.DB) {
+    await ensureFeatures(env);
+    for (const tbl of ['customers', 'providers']) {
+      try { const r = await env.DB.prepare(`UPDATE ${tbl} SET mobile=?, otp_bypass=0, updated_at=? WHERE psid=?`).bind(mobile, now, psid).run();
+        updated += Number(r.meta?.changes || 0); } catch {}
+      try { await env.DB.prepare(`UPDATE ${tbl} SET mobile_confirmed=1 WHERE psid=?`).bind(psid).run(); } catch {}
+    }
+    if (ctx.customer_id) {
+      try { const r = await env.DB.prepare("UPDATE customers SET mobile=?, otp_bypass=0, updated_at=? WHERE id=?").bind(mobile, now, ctx.customer_id).run();
+        if (!updated) updated = Number(r.meta?.changes || 0); } catch {}
+      try { await env.DB.prepare("UPDATE customers SET mobile_confirmed=1 WHERE id=?").bind(ctx.customer_id).run(); } catch {}
+    }
+  }
+  if (env.STATE) {
+    await env.STATE.put('verified:' + psid + ':' + mobile, String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
+    if (via === 'contact_share')
+      await env.STATE.put('contactverified:' + psid + ':' + mobile, String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
+    try { await env.STATE.delete('otp:' + psid); } catch {}
+  }
+  await setTgKeyboardState(env, psid, 'done');
+  if (ctx.kind === 'number_hold' && ctx.match_id && env.DB) {
+    await ensureMatches(env);
+    await env.DB.prepare("UPDATE matches SET number_hold_at=NULL, number_hold_reminded_at=NULL, provider_called_at=NULL, customer_confirmed_call_at=NULL, mobile_released_at=? WHERE id=?")
+      .bind(now, ctx.match_id).run();
+    if (env.STATE) { try { await env.STATE.delete('callask:' + ctx.match_id); await env.STATE.delete('callswitch:' + ctx.match_id); } catch {} }
+    await send(env, psid, 'ধন্যবাদ। আপনার নতুন মোবাইল নম্বর যাচাই সম্পন্ন হয়ে সংরক্ষণ করা হয়েছে, একই প্রোভাইডারকে এই নম্বরে কল করতে বলা হয়েছে। অনুগ্রহ করে ফোনের কাছে থাকবেন।');
+    if (ctx.provider_psid) await send(env, ctx.provider_psid,
+      'কাস্টমার নতুন মোবাইল নম্বর দিয়েছেন: ' + mobile + '\nঅনুগ্রহ করে এই নম্বরে কল করে এখানে আপডেট জানাবেন।');
+  }
+  return { ok: true, status: 'updated', mobile, updated };
+}
+async function startNumberChangeOtp(env: Env, psid: string, mobileRaw: string, ctx: Row = {}): Promise<Row> {
+  const mobile = '0' + normMobile(mobileRaw).slice(3);
+  if (!/^01[3-9]\d{8}$/.test(mobile)) {
+    await send(env, psid, 'দেওয়া মোবাইল নম্বরটি সঠিক মনে হচ্ছে না। অনুগ্রহ করে ১১ সংখ্যার সঠিক মোবাইল নম্বরটি আবার পাঠান।');
+    return { ok: false, status: 'invalid_mobile', sent: false };
+  }
+  if (await numberClash(env, psid, mobile, ctx.customer_id)) {
+    await send(env, psid, 'দুঃখিত, এই মোবাইল নম্বরটি অন্য রেজিস্ট্রেশনে ব্যবহার করা আছে, তাই এটি নেওয়া যাচ্ছে না। আপনার নিজের অন্য সঠিক নম্বর থাকলে পাঠান।');
+    return { ok: false, status: 'clash', sent: false };
+  }
+  await forceTgContactKeyboard(env, psid); // contact-share alternative stays visible
+  if (!env.SMS_API_KEY || !env.STATE) {
+    await failLog(env, 'sms_otp', { psid, error: 'number_change_sms_unavailable' });
+    await send(env, psid, isTelegramPsid(psid)
+      ? 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না, তাই নম্বরটি এখনো পরিবর্তন হয়নি। কিছুক্ষণ পর আবার চেষ্টা করুন, অথবা কন্টাক্ট বাটন চেপে নিজের নম্বর শেয়ার করুন, তাতে কোড লাগবে না।'
+      : 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না, তাই নম্বরটি এখনো পরিবর্তন হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+    return { ok: false, status: 'no_key', sent: false };
+  }
+  if (!(await otpSendAllowed(env, psid, mobile))) {
+    await send(env, psid, OTP_LIMIT_MSG);
+    return { ok: false, status: 'rate_limited', sent: false };
+  }
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const pending = { mobile, hash: await otpHash(env, code, psid), exp: Date.now() + 5 * 60 * 1000,
+    attempts: 0, resends: 0, lastSent: Date.now(), numChange: ctx };
+  await env.STATE.put('otp:' + psid, JSON.stringify(pending), { expirationTtl: 300 });
+  const sent = await sendOtpSms(env, mobile, code);
+  if (!sent) {
+    await env.STATE.delete('otp:' + psid);
+    await send(env, psid, isTelegramPsid(psid)
+      ? 'দুঃখিত, যাচাই কোড পাঠানো যায়নি, তাই নম্বরটি এখনো পরিবর্তন হয়নি। আবার চেষ্টা করুন, অথবা কন্টাক্ট বাটন চেপে নিজের নম্বর শেয়ার করুন, তাতে কোড লাগবে না।'
+      : 'দুঃখিত, যাচাই কোড পাঠানো যায়নি, তাই নম্বরটি এখনো পরিবর্তন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+    return { ok: false, status: 'send_failed', sent: false };
+  }
+  await otpSendRecord(env, psid, mobile);
+  await send(env, psid, 'আপনার নতুন মোবাইল নম্বরে ৬ সংখ্যার যাচাই কোড SMS পাঠানো হয়েছে। কোডটি এখানে পাঠালে নম্বর পরিবর্তন সম্পন্ন হবে।');
+  return { ok: true, status: 'sent', sent: true };
+}
+// Explicit registration number change / add new number (typed).
+async function handleNumberChangeRequest(env: Env, psid: string, text: string): Promise<boolean> {
+  const t = String(text || '').normalize('NFC');
+  if (!/(নম্বর|নাম্বার|মোবাইল)[^।\n]{0,40}(পরিবর্তন|বদল|আপডেট|যোগ|নতুন)|নতুন[^।\n]{0,20}(নম্বর|নাম্বার|মোবাইল)|change (my )?(mobile|number)|update (my )?(mobile|number)|add (a )?(new )?(mobile|number)/i.test(t)) return false;
+  if (!env.DB) return false;
+  const prov = await env.DB.prepare('SELECT id,mobile FROM providers WHERE psid=? ORDER BY id DESC LIMIT 1').bind(psid).first().catch(() => null);
+  const cust = await env.DB.prepare('SELECT id,mobile FROM customers WHERE psid=? ORDER BY id DESC LIMIT 1').bind(psid).first().catch(() => null);
+  if (!prov && !cust) return false; // new registration flow handles it
+  const found = findMobileInText(t);
+  if (!found) {
+    await forceTgContactKeyboard(env, psid);
+    await send(env, psid, isTelegramPsid(psid)
+      ? 'নতুন মোবাইল নম্বরটি লিখে পাঠান, সেই নম্বরে যাচাই কোড যাবে। অথবা কন্টাক্ট বাটন চেপে নিজের নম্বর শেয়ার করুন, তাতে কোড লাগবে না।'
+      : 'নতুন মোবাইল নম্বরটি লিখে পাঠান, সেই নম্বরে যাচাই কোড যাবে। কোডটি পাঠালে নম্বর পরিবর্তন সম্পন্ন হবে।');
+    return true;
+  }
+  const mobile = '0' + normMobile(found).slice(3);
+  const current = [prov?.mobile, cust?.mobile].filter(Boolean).map((x: any) => '0' + normMobile(String(x)).slice(3));
+  if (current.includes(mobile)) {
+    await send(env, psid, 'এই মোবাইল নম্বরটিই আপনার রেজিস্ট্রেশনে আছে, পরিবর্তনের দরকার নেই।');
+    return true;
+  }
+  await startNumberChangeOtp(env, psid, mobile, { kind: 'registration' });
+  return true;
+}
+// Messenger code/resend for a pending number change (Telegram route
+// is handleTelegramOtpReply). OTP required even while OTP_ENABLED=false.
+async function handleNumberChangeOtpReply(env: Env, psid: string, text: string): Promise<boolean> {
+  if (isTelegramPsid(psid) || !env.STATE) return false;
+  let pend = null; try { pend = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
+  if (!pend || !pend.numChange) return false;
+  if (isOtpResendRequest(text)) {
+    const r = await resendOtp(env, psid);
+    await send(env, psid, r.sent ? 'নতুন যাচাই কোড আবার SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।'
+      : r.status === 'wait_one_minute' ? 'এক মিনিট পর আবার কোড পাঠানো যাবে। অনুগ্রহ করে একটু অপেক্ষা করুন।'
+      : 'দুঃখিত, এই মুহূর্তে কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
+    return true;
+  }
+  const code = extractOtpCandidate(text);
+  if (!code) return false;
+  const r = await verifyOtpCode(env, psid, code);
+  if (r.ok && r.num_change) {
+    if (r.num_change.kind !== 'number_hold')
+      await send(env, psid, 'ধন্যবাদ, নতুন মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে এবং আপনার রেজিস্ট্রেশনে নম্বরটি পরিবর্তন করা হয়েছে।');
+    return true;
+  }
+  await send(env, psid, r.status === 'wrong_code' ? 'কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এর কোডটি আবার যাচাই করে পাঠান। নম্বরটি এখনো পরিবর্তন হয়নি।'
+    : r.status === 'expired' ? 'কোডটির মেয়াদ শেষ, নম্বরটি পরিবর্তন হয়নি। নতুন কোড পেতে লিখুন: আসেনি'
+    : 'দুঃখিত, যাচাই সম্পন্ন করা যায়নি, নম্বরটি পরিবর্তন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+  return true;
+}
+// Own contact-share number change: immediate, NO OTP. Returns true
+// when consumed (number-hold, pending change, or registered user
+// sharing a different own number). Other's contact already rejected.
+async function handleContactNumberChange(env: Env, psid: string, digits: string): Promise<boolean> {
+  if (!env.DB) return false;
+  const mobile = '0' + normMobile(digits).slice(3);
+  let pend = null; try { pend = env.STATE ? JSON.parse(await env.STATE.get('otp:' + psid) || 'null') : null; } catch {}
+  // Number-hold customer sharing own contact.
+  await ensureMatches(env);
+  const hold = await env.DB.prepare(`SELECT mt.id,mt.request_id,p.psid AS provider_psid,c.id AS customer_id,c.mobile AS customer_mobile
+    FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id
+    JOIN customers c ON c.id=r.customer_id
+    WHERE r.status='accepted' AND c.psid=? AND mt.number_hold_at IS NOT NULL ORDER BY mt.id DESC LIMIT 1`).bind(psid).first().catch(() => null);
+  if (hold) {
+    const old = '0' + normMobile(String(hold.customer_mobile || '')).slice(3);
+    if (mobile === old) {
+      await handleCallConfirmation(env, psid, 'নম্বর ঠিক আছে');
+      return true;
+    }
+    const r = await applyNumberChange(env, psid, mobile,
+      { kind: 'number_hold', match_id: hold.id, request_id: hold.request_id, customer_id: hold.customer_id, provider_psid: hold.provider_psid }, 'contact_share');
+    if (!r.ok) await send(env, psid, 'দুঃখিত, এই মোবাইল নম্বরটি অন্য রেজিস্ট্রেশনে ব্যবহার করা আছে, তাই এটি নেওয়া যাচ্ছে না।');
+    return true;
+  }
+  const prov = await env.DB.prepare('SELECT id,mobile FROM providers WHERE psid=? ORDER BY id DESC LIMIT 1').bind(psid).first().catch(() => null);
+  const cust = await env.DB.prepare('SELECT id,mobile FROM customers WHERE psid=? ORDER BY id DESC LIMIT 1').bind(psid).first().catch(() => null);
+  if (!prov && !cust) return false;
+  const current = [prov?.mobile, cust?.mobile].filter(Boolean).map((x: any) => '0' + normMobile(String(x)).slice(3));
+  if (current.includes(mobile) && !(pend && pend.numChange)) return false;
+  if (current.includes(mobile)) {
+    if (env.STATE) { try { await env.STATE.delete('otp:' + psid); } catch {} }
+    await send(env, psid, 'এই মোবাইল নম্বরটিই আপনার রেজিস্ট্রেশনে আছে, পরিবর্তনের দরকার নেই।');
+    return true;
+  }
+  const r = await applyNumberChange(env, psid, mobile, { kind: 'registration' }, 'contact_share');
+  await send(env, psid, r.ok
+    ? 'ধন্যবাদ, আপনার মোবাইল নম্বর পরিবর্তন করা হয়েছে। নিজের নম্বর শেয়ার করায় যাচাই কোড লাগেনি।'
+    : 'দুঃখিত, এই মোবাইল নম্বরটি অন্য রেজিস্ট্রেশনে ব্যবহার করা আছে, তাই এটি নেওয়া যাচ্ছে না।');
+  return true;
+}
+
 // Ira 2026-12-22: NO system OTP detection before AI. The AI decides
 // whether a message contains an OTP (only code / full forwarded SMS /
 // Bengali digits / code in a sentence) and calls verify_otp with ONLY
 // the six-digit code. This function only validates that code against
 // the pending hash, expiry and attempts, then inserts registration.
 async function verifyOtpCode(env: Env, psid: string, codeRaw: string): Promise<Row> {
-  if (!otpRequiredFor(env, psid)) return { ok: false, status: 'otp_disabled', sent: false };
+  let earlyPend = null; try { earlyPend = env.STATE ? JSON.parse(await env.STATE.get('otp:' + psid) || 'null') : null; } catch {}
+  if (!otpRequiredFor(env, psid) && !(earlyPend && earlyPend.numChange)) return { ok: false, status: 'otp_disabled', sent: false };
   const code = bnDigits(String(codeRaw || '')).replace(/[\s-]/g, '');
   if (!/^\d{6}$/.test(code)) return { ok: false, status: 'invalid_code_format' };
   if (!env.STATE) return { ok: false, status: 'no_state' };
@@ -3259,6 +3531,11 @@ async function verifyOtpCode(env: Env, psid: string, codeRaw: string): Promise<R
   await env.STATE.delete('otp:' + psid);
   await env.STATE.put('verified:' + psid + ':' + normMobile(p.mobile), String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
   await setTgKeyboardState(env, psid, 'done'); // OTP verified: remove keyboard
+  if (p.numChange) {
+    const applied = await applyNumberChange(env, psid, p.mobile, p.numChange, 'otp');
+    if (!applied.ok) return { ok: false, status: applied.status, num_change: p.numChange };
+    return { ok: true, status: 'verified', num_change: p.numChange, mobile: applied.mobile, missing: [] };
+  }
   if (p.lead) p.lead.verified = true;
   let res = null; try { res = await insertLeadD1(env, p.lead, p.parsed); } catch (e: any) { console.log('otp insert fail', e.message); }
   const missing = missingEssentialInfo(p.parsed || {}, (p.lead && p.lead.role) || 'unknown');
@@ -3460,9 +3737,9 @@ async function startOtpVerification(env: Env, psid: string, mobile: string, lead
 // Ira 2026-12-22: AI decides resend intent and calls resend_otp;
 // no system resend detection before AI. This only sends/creates code.
 async function resendOtp(env: Env, psid: string): Promise<Row> {
-  if (!otpRequiredFor(env, psid)) return { ok: false, status: 'otp_disabled', sent: false };
   if (!env.STATE) return { ok: false, status: 'no_state', sent: false };
   let p = null; try { p = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
+  if (!otpRequiredFor(env, psid) && !(p && p.numChange)) return { ok: false, status: 'otp_disabled', sent: false };
   if (!p) {
     const ctx = await registrationContext(env, psid, '');
     if (!ctx.mobile) return { ok: false, status: 'mobile_missing', sent: false, missing: ['মোবাইল নম্বর'] };
@@ -3512,6 +3789,10 @@ async function handleTelegramOtpReply(env: Env, psid: string, text: string): Pro
   }
   if (pend && code) {
     const r = await verifyOtpCode(env, psid, code);
+    if (r.ok && r.num_change) {
+      if (r.num_change.kind === 'number_hold') return reply('ধন্যবাদ, নতুন মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে।');
+      return reply('ধন্যবাদ, নতুন মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে এবং আপনার রেজিস্ট্রেশনে নম্বরটি পরিবর্তন করা হয়েছে।');
+    }
     if (r.ok) {
       const miss: string[] = Array.isArray(r.missing) ? r.missing : [];
       const done = await reply(miss.length
@@ -3755,7 +4036,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       stopTypingGuard(psid);
       return;
     }
-    const deterministic = [handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, handleSalaryReply,
+    const deterministic = [handleNumberChangeOtpReply, handleNumberChangeRequest, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, handleSalaryReply,
       handleGotJobReply, handlePlaceActualReply, handlePlaceAnswer, handleCallConfirmation, handleProviderAccept];
     for (const handler of deterministic) {
       if (await handler(env, psid, text)) {
@@ -4283,6 +4564,7 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
       return;
     }
     await setTgKeyboardState(env, psid, 'done'); // own contact-share verified
+    if (await handleContactNumberChange(env, psid, digits)) return;
     if (await handleTelegramLinking(env, psid, '', digits)) return;
     // Own contact-share = verified mobile, no OTP (Ira 2026-12-29).
     if (env.STATE) {
