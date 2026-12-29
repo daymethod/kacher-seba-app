@@ -543,17 +543,17 @@ function gatedSendResult(psid: string) {
   return { ok: false, status: 400, code: hard ? 2022 : 10, subcode: hard ? 1404078 : 1893063,
     restricted: true, hard, cooldownUntil: fbCooldownUntil(psid) };
 }
-async function send(env: Env, psid: string, text: string) {
+async function send(env: Env, psid: string, text: string, opts?: Row) {
   if (!manualSendPsids.has(psid)) text = channelWording(text, psid);
   // Typing refresh stops BEFORE final reply (Ira 2026-12-29): no
   // sendChatAction/typing_on after final message. Waiting msgs exempt.
   if (!(typeof WAITING_MSGS !== 'undefined' && WAITING_MSGS.includes(text))) stopTypingGuard(psid);
-  const res: any = isTelegramPsid(psid) ? await telegramSend(env, psid, text)
-    : await withFbGraphLock(() => sendLocked(env, psid, text));
+  const res: any = isTelegramPsid(psid) ? await telegramSend(env, psid, text, opts?.telegramMarkup)
+    : await withFbGraphLock(() => sendLocked(env, psid, text, opts?.quickReplies));
   if (res && res.ok) await logChat(env, psid, manualSendPsids.has(psid) ? 'manual' : 'assistant', text);
   return res;
 }
-async function sendLocked(env: Env, psid: string, text: string) {
+async function sendLocked(env: Env, psid: string, text: string, quickReplies?: Row[]) {
   await loadFbRestriction(env);
   if (isSendRestricted(psid)) {
     // Restricted: do NOT call Facebook at all (retrying worsens it).
@@ -565,7 +565,7 @@ async function sendLocked(env: Env, psid: string, text: string) {
   while (rest.length > 1900) { let cut = rest.lastIndexOf('\n', 1900); if (cut < 500) cut = 1900; chunks.push(rest.slice(0, cut)); rest = rest.slice(cut).trimStart(); }
   if (rest) chunks.push(rest);
   let last: { ok: boolean; status: number; code?: number; subcode?: number; restricted?: boolean; cooldownUntil?: number; clone?: () => Response } = { ok: false, status: 0 };
-  for (const chunk of chunks) {
+  for (let ci = 0; ci < chunks.length; ci++) { const chunk = chunks[ci];
     if (isSendRestricted(psid)) {
       return gatedSendResult(psid);
     }
@@ -579,7 +579,7 @@ async function sendLocked(env: Env, psid: string, text: string) {
       const res = await fetch(GRAPH + '/me/messages', {
         method: 'POST', signal: AbortSignal.timeout(15000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.PAGE_ACCESS_TOKEN },
-        body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message: { text: chunk } }),
+        body: JSON.stringify({ recipient: { id: psid }, messaging_type: 'RESPONSE', message: { text: chunk, ...(ci === chunks.length - 1 && quickReplies ? { quick_replies: quickReplies } : {}) } }),
       });
       logFbCall('message', res, started);
       let err: { code: number; subcode: number; restricted?: boolean; cooldownUntil?: number } = { code: 0, subcode: 0 };
@@ -709,6 +709,8 @@ async function ensureFeatures(env: Env) {
     ['matches', 'needs_review INTEGER DEFAULT 0'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
     ['ai_retry', 'turn_key TEXT'], ['providers', 'notifications_enabled INTEGER DEFAULT 1'], ['customers', 'notifications_enabled INTEGER DEFAULT 1'],
     ['providers', 'otp_bypass INTEGER DEFAULT 0'], ['customers', 'otp_bypass INTEGER DEFAULT 0'],
+    ['chat_messages', 'deleted_at TEXT'], ['customers', "status TEXT DEFAULT 'active'"],
+    ['providers', 'cancelled_at TEXT'], ['customers', 'cancelled_at TEXT'],
   ];
   for (const [t, c] of alters) { try { await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${c}`).run(); } catch {} }
   // One pending retry per queue batch turn: duplicate retry scheduling
@@ -1214,12 +1216,20 @@ async function getTaskData(env: Env, psid: string): Promise<Row> {
        WHERE p.psid=? ORDER BY mt.id DESC LIMIT 10`).bind(psid).all()).results || [];
     const tasks = rows.map((r: any) => {
       const accepted = !!r.mobile_released_at;
-      return { task_id: r.id, request_id: r.request_id, service: r.service,
+      const outcome = accepted ? 'accepted_by_you'
+        : r.provider_response === 'expired' ? 'expired'
+        : r.provider_response === 'declined' ? 'declined_by_you'
+        : r.request_status === 'accepted' ? 'accepted_by_other'
+        : r.request_status === 'cancelled' ? 'cancelled'
+        : r.request_status === 'done' ? 'done' : 'open';
+      const closedNotYours = outcome !== 'open' && outcome !== 'accepted_by_you';
+      return { task_id: r.id, request_id: r.request_id, service: r.service, outcome,
         service_type: r.service_type, district: r.district, thana: r.thana, area: r.area,
-        customer_name: r.customer_name, customer_address: r.customer_address,
+        customer_name: closedNotYours ? null : r.customer_name,
+        customer_address: closedNotYours ? null : r.customer_address,
         // Customer mobile only after this provider accepted (existing rule).
         customer_mobile: accepted ? r.customer_mobile : null,
-        details: r.details, urgency: r.urgency, request_status: r.request_status,
+        details: closedNotYours ? null : r.details, urgency: r.urgency, request_status: r.request_status,
         informed_at: r.informed_at, provider_response: r.provider_response,
         accepted, provider_called: !!r.provider_called_at,
         customer_confirmed_call: !!r.customer_confirmed_call_at,
@@ -1425,20 +1435,20 @@ async function startSyncConversations(env: Env, cap = 5, waitUntil?: (p: Promise
 // untagged Messenger (Meta error 10/2018278, restriction risk) — SMS with
 // fb.me/kacherseba instead, never ask reply to the sender number. Every
 // attempt is written into the AI session.
-async function sendSmart(env: Env, psid: string, text: string) {
+async function sendSmart(env: Env, psid: string, text: string, opts?: Row) {
   text = channelWording(text, psid);
   if (env.STATE && await env.STATE.get('notify_off:' + psid)) return { via: 'opt_out', ok: false };
   if (isTelegramPsid(psid)) {
     // No 24h window / SMS fallback on Telegram: bot may message any user
     // who has started it. Failure stays a failure (caller retries/logs).
-    const res: any = await send(env, psid, text);
-    if (res && res.ok) { await appendSession(env, psid, 'assistant', text); return { via: 'telegram', ok: true }; }
+    const res: any = await send(env, psid, text, opts);
+    if (res && res.ok) { await appendSession(env, psid, 'assistant', text); return { via: 'telegram', ok: true, messageId: res.result?.message_id }; }
     return { via: 'telegram', ok: false };
   }
   const last = await lastInboundAt(env, psid);
   const outside = last > 0 && Date.now() - last > 24 * 60 * 60 * 1000;
   if (!outside) {
-    const res: any = await send(env, psid, text);
+    const res: any = await send(env, psid, text, opts);
     if (res && res.ok) { await appendSession(env, psid, 'assistant', text); return { via: 'messenger', ok: true }; }
     const windowErr = res && (res.subcode === 2018278 || res.subcode === 2534022);
     // Restricted (1893063) or window error: proactive text is important,
@@ -1819,6 +1829,7 @@ ADDRESS: Verify district, thana, and এলাকা/গ্রাম fit togethe
 
 CONVERSATION RULES: The latest service request is the active one; do not bring up old services, and first acknowledge the new request. Answer the user's real question first, then ask for remaining required information. Do not ask again for a preference already stated, such as which district or what kind of job. Do not forget the service/context from earlier discussion and ask the service type again if the function data or the last 20 messages contain it. Do not say only "information saved" every time; when information is complete, clearly say in Bangla that registration is complete (রেজিস্ট্রেশন সম্পূর্ণ হয়েছে) and what the next step is; do not ask again for a service area, thana, or any other information the user already gave. If the user is angry or complains, calmly express sorrow. If asked which model you are, say you are the কাছের সেবা assistant; never name a model and never claim to be human.
 
+USER CHOICES: A user may cancel registration (রেজিস্ট্রেশন বাতিল করুন), delete all data (আমার তথ্য মুছে দিন), or stop notifications (নোটিফিকেশন বন্ধ করুন). The system typed-text confirmation handles these; never claim you did it yourself and never discourage or argue. Do not mention these proactively; only if the user asks or wants to stop, give the exact phrase to write.
 FREE SERVICE: Registration and service are completely free now; no fee, app, or WhatsApp is needed now. If a charge is ever introduced in future, it will be told clearly before the customer/provider accepts; never collect payment without that prior notice. If asked about fees, say this clearly.
 
 UNKNOWN OPERATIONAL INFORMATION: If you do not know an operational fact (price/পারিশ্রমিক, timing, policy, availability, office process), do not guess or invent it. Say in Bangla that you will check and inform them; the system emails Ira about unknown operational questions. Never promise a time or amount you do not know.
@@ -1977,6 +1988,122 @@ async function ensureMatches(env: Env) {
     UNIQUE(request_id, provider_id))`).run();
   for(const col of ['provider_called_at TEXT','customer_confirmed_call_at TEXT','call_conflict INTEGER DEFAULT 0']){ try{ await env.DB.prepare('ALTER TABLE matches ADD COLUMN '+col).run(); }catch{} }
 }
+
+// Provider job-proposal buttons (Ira 2026-12-29): Telegram inline
+// keyboard / Messenger quick replies. callback_data/payload carries
+// match+request id; ownership is always re-verified against the
+// tapping psid, so a forged/forwarded tap can never accept for
+// another provider. Text accept/decline keeps working.
+function jobButtonData(action: 'a' | 'd', matchId: number, requestId: number) {
+  return 'job:' + action + ':' + matchId + ':' + requestId;
+}
+function parseJobButton(text: string): { action: 'a' | 'd'; matchId: number; requestId: number } | null {
+  const m = String(text || '').trim().match(/^job:([ad]):(\d+):(\d+)$/);
+  return m ? { action: m[1] as 'a' | 'd', matchId: Number(m[2]), requestId: Number(m[3]) } : null;
+}
+function jobTelegramMarkup(matchId: number, requestId: number): Row {
+  return { inline_keyboard: [[
+    { text: 'কাজটি করবো', callback_data: jobButtonData('a', matchId, requestId) },
+    { text: 'কাজটি করবো না', callback_data: jobButtonData('d', matchId, requestId) },
+  ]] };
+}
+function jobQuickReplies(matchId: number, requestId: number): Row[] {
+  return [
+    { content_type: 'text', title: 'কাজটি করবো', payload: jobButtonData('a', matchId, requestId) },
+    { content_type: 'text', title: 'কাজটি করবো না', payload: jobButtonData('d', matchId, requestId) },
+  ];
+}
+
+// Proposal deleted from chat => also deleted from AI session (Ira
+// 2026-12-29): remove the proposal entry from hist: KV, scrub any
+// summary mention, flag chat_messages rows deleted_at (audit row kept,
+// inbox shows a deleted marker, AI context excludes it), and leave a
+// short closed-note so the AI never treats the job as still open.
+// Idempotent: duplicate delete/retire is safe.
+async function scrubProposalFromSession(env: Env, psid: string, requestId: number, note: string) {
+  const marker = '(কাজ নম্বর ' + requestId + ')';
+  const closedNote = note.includes(marker) ? note : note + ' ' + marker;
+  if (env.STATE) {
+    try {
+      let hist: any[] = [];
+      try { hist = JSON.parse(await env.STATE.get('hist:' + psid) || '[]'); } catch {}
+      if (Array.isArray(hist)) {
+        const kept = hist.filter((h: any) => {
+          const c = String(h?.content || '');
+          return !(c.includes('আপনার এলাকায় একটি কাজ আছে') && c.includes(marker));
+        });
+        if (!kept.some((h: any) => String(h?.content || '') === closedNote))
+          kept.push({ role: 'assistant', content: closedNote });
+        await env.STATE.put('hist:' + psid, JSON.stringify(kept.slice(-20)), { expirationTtl: 60 * 60 * 24 * 365 });
+      }
+      const summary = await env.STATE.get('summary:' + psid).catch(() => null);
+      if (summary && (summary.includes(marker) || summary.includes('কাজ নম্বর ' + requestId))) {
+        const cleaned = summary.split(/(?<=[.!?।])\s+/).filter((part: string) =>
+          !part.includes('কাজ নম্বর ' + requestId)).join(' ').trim();
+        await env.STATE.put('summary:' + psid, cleaned, { expirationTtl: 60 * 60 * 24 * 365 });
+      }
+    } catch (e: any) { console.log('scrub session fail', e.message); }
+  }
+  if (env.DB) {
+    try {
+      await ensureFeatures(env);
+      const rows = (await env.DB.prepare('SELECT id,text FROM chat_messages WHERE psid=? AND deleted_at IS NULL ORDER BY id DESC LIMIT 200').bind(psid).all()).results || [];
+      for (const r of rows) {
+        if (String(r.text || '').includes('আপনার এলাকায় একটি কাজ আছে') && String(r.text || '').includes(marker))
+          await env.DB.prepare('UPDATE chat_messages SET deleted_at=? WHERE id=?').bind(new Date().toISOString(), r.id).run();
+      }
+    } catch (e: any) { console.log('scrub chat_messages fail', e.message); }
+  }
+}
+// Retire Telegram proposal messages (Ira 2026-12-29): when a request is
+// taken/cancelled/expired or escalation moves on, delete the bot's own
+// proposal message so a late tap cannot happen (Telegram: bot may
+// delete own messages, ~48h limit). Delete failure (too old/already
+// gone) falls back to editing the text to the note with buttons
+// removed, then to removing buttons only. Already-deleted is safe.
+// Messenger cannot delete/edit sent messages: quick replies only, and
+// the state guards in handleProviderAccept reject late taps there.
+async function retireProposalMessages(env: Env, requestId: number, opts?: { exceptMatchId?: number; onlyMatchId?: number; note?: string }) {
+  if (!env.DB || !requestId) return 0;
+  await ensureMatches(env);
+  const note = opts?.note || 'কাজটি অন্য প্রোভাইডার নিয়েছেন, পরের কাজ এলে জানানো হবে।';
+  const rows = (await env.DB.prepare(
+    `SELECT mt.id AS match_id, mt.message_id, mt.provider_response, mt.mobile_released_at, p.psid FROM matches mt JOIN providers p ON p.id=mt.provider_id
+     WHERE mt.request_id=?`
+  ).bind(requestId).all()).results || [];
+  let retired = 0;
+  for (const r of rows) {
+    if (opts?.exceptMatchId && r.match_id === opts.exceptMatchId) continue;
+    if (opts?.onlyMatchId && r.match_id !== opts.onlyMatchId) continue;
+    const ownNote = r.mobile_released_at && r.provider_response === 'interested'
+      ? 'আপনি এই কাজটি নিয়েছেন।' : note;
+    // Session/chat-history scrub applies on every channel, even where
+    // the sent message itself cannot be deleted (Messenger/SMS).
+    await scrubProposalFromSession(env, r.psid, requestId, ownNote);
+    if (!isTelegramPsid(r.psid) || !r.message_id || r.message_id === 'sms') { retired++; continue; }
+    const chatId = String(r.psid).slice(3);
+    const messageId = Number(r.message_id);
+    if (!/^\d+$/.test(chatId) || !Number.isFinite(messageId)) { retired++; continue; }
+    let done = false;
+    const del: any = await telegramApi(env, 'deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => null);
+    if (del && del.ok) done = true;
+    if (!done) {
+      const edit: any = await telegramApi(env, 'editMessageText',
+        { chat_id: chatId, message_id: messageId, text: note, reply_markup: { inline_keyboard: [] } }).catch(() => null);
+      if (edit && edit.ok) done = true;
+    }
+    if (!done) {
+      const markup: any = await telegramApi(env, 'editMessageReplyMarkup',
+        { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } }).catch(() => null);
+      if (markup && markup.ok) done = true;
+    }
+    // Clear stored id after any attempt outcome: an already-deleted or
+    // too-old message must not be retried on every later event.
+    await env.DB.prepare('UPDATE matches SET message_id=NULL WHERE id=?').bind(r.match_id).run();
+    retired++;
+  }
+  return retired;
+}
 // Inform nearby same-category providers about a customer request (Ira rule:
 // provider gets customer name/address/job first, never the other way round;
 // customer mobile only after an informed provider agrees, free below 200).
@@ -2046,16 +2173,22 @@ async function notifyProvidersForRequest(env: Env, requestId: number, limit = 10
       'INSERT OR IGNORE INTO matches(request_id,provider_id,informed_at,charge_required) VALUES (?,?,?,0)'
     ).bind(requestId, p.id, now).run();
     if (!ins.meta || ins.meta.changes === 0) continue; // already informed, never repeat
+    const matchRow = await env.DB.prepare('SELECT id FROM matches WHERE request_id=? AND provider_id=?').bind(requestId, p.id).first();
+    const matchId = Number(matchRow?.id || 0);
     const text = 'আপনার এলাকায় একটি কাজ আছে।\n'
       + 'সেবা: ' + req.category_bn + (req.details && req.details !== req.category_bn ? ' (' + req.details + ')' : '') + '\n'
       + 'কাস্টমারের নাম: ' + req.customer_name + '\n'
       + 'ঠিকানা: ' + addr + '\n'
-      + 'কাজটি করতে চাইলে এই মেসেজের উত্তরে লিখুন: কাজটি করবো (কাজ নম্বর ' + requestId + ')';
+      + 'কাজটি করতে চাইলে নিচের বোতাম চাপুন, অথবা লিখুন: কাজটি করবো (কাজ নম্বর ' + requestId + ')';
     try {
-      const res = await sendSmart(env, p.psid, text);
+      const res: any = await sendSmart(env, p.psid, text, matchId ? {
+        telegramMarkup: jobTelegramMarkup(matchId, requestId),
+        quickReplies: jobQuickReplies(matchId, requestId),
+      } : undefined);
       if (res && res.ok) {
         notified++;
         if (res.via === 'sms') await env.DB.prepare("UPDATE matches SET message_id='sms' WHERE request_id=? AND provider_id=?").bind(requestId, p.id).run();
+        else if (res.via === 'telegram' && res.messageId) await env.DB.prepare('UPDATE matches SET message_id=? WHERE request_id=? AND provider_id=?').bind(String(res.messageId), requestId, p.id).run();
       } else {
         await env.DB.prepare('DELETE FROM matches WHERE request_id=? AND provider_id=? AND message_id IS NULL').bind(requestId, p.id).run();
         console.log('provider notify failed', requestId, p.id, res && res.via);
@@ -2113,46 +2246,115 @@ async function handleCallConfirmation(env: Env, psid: string, text: string){
  return true;
 }
 async function handleProviderAccept(env: Env, psid: string, text: string) {
-  if (!env.DB) return false;
+  const r = await handleJobDecision(env, psid, text);
+  return r.handled;
+}
+// Accept/decline, by button (job:a|d:match:request) or by text.
+// Returns outcome for the Telegram callback toast. Ownership: the
+// match must belong to the tapping/writing psid. Duplicate taps,
+// late accept (taken by another), cancelled/expired requests and
+// wrong-provider taps never release the customer mobile and never
+// re-escalate.
+async function handleJobDecision(env: Env, psid: string, text: string): Promise<{ handled: boolean; outcome: string; toast: string }> {
+  const no = { handled: false, outcome: 'unclear', toast: '' };
+  if (!env.DB) return no;
   await ensureMatches(env);
+  const btn = parseJobButton(text);
+  const reqNo = btn ? btn.requestId : Number((String(text || '').match(/কাজ নম্বর\s*([0-9]+)/) || [])[1] || 0);
   const m = await env.DB.prepare(
-    `SELECT mt.id AS match_id, mt.request_id, r.category_id, r.district,
+    `SELECT mt.id AS match_id, mt.request_id, mt.provider_response, mt.mobile_released_at, r.status AS req_status, r.category_id, r.district,
             c.name AS customer_name, c.mobile AS customer_mobile, c.address, c.upazila, c.area, c.psid AS customer_psid, p.name AS provider_name, p.address AS provider_address, p.upazila AS provider_upazila, p.area AS provider_area, p.district AS provider_district, p.experience AS provider_experience
      FROM matches mt JOIN providers p ON p.id=mt.provider_id
      JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id
-     WHERE p.psid=? AND mt.mobile_released_at IS NULL AND r.status IN ('open','informed')
-       AND (?=0 OR r.id=?)
+     WHERE p.psid=? AND (?=0 OR mt.id=?) AND (?=0 OR r.id=?)
      ORDER BY mt.informed_at DESC, mt.id DESC LIMIT 1`
-  ).bind(psid, Number((String(text||'').match(/কাজ নম্বর\s*([0-9]+)/)||[])[1]||0), Number((String(text||'').match(/কাজ নম্বর\s*([0-9]+)/)||[])[1]||0)).first();
-  if (!m) { const closed=await env.DB.prepare("SELECT mt.id FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id WHERE p.psid=? AND mt.mobile_released_at IS NULL AND r.status='accepted' ORDER BY mt.informed_at DESC LIMIT 1").bind(psid).first(); if(closed && /কাজটি করবো|রাজি|করবো|accept/i.test(text)){ const dyn=await callAI(env,[{role:'system',content:(isTelegramPsid(psid)?'তুমি কাছের সেবা টেলিগ্রাম সহকারী।':'তুমি কাছের সেবা পেজের মেসেঞ্জার সহকারী।')+' সহজ বাংলায় নিজের ভাষায় ছোট করে জানাও: এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানানো হবে। কোনো তৈরি বাক্য হুবহু ব্যবহার করবে না।'},{role:'user',content:String(text||'')}]); await send(env,psid,dyn ? guardOutputReply(dyn,{otpOff:!otpEnabled(env),userText:text,psid}).text : 'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার নিয়েছেন, পরের কাজ এলে জানাবো।'); return true; } return false; }
-  const acc=String(await callAI(env,[{role:'system',content:'Reply only accept, decline, or unclear: does provider accept or decline the job proposal? A greeting, question, thanks or unrelated message is unclear.'},{role:'user',content:String(text||'')} ])||'').toLowerCase();
-  if(!/accept|decline/.test(acc)) return false;
-  if(acc.includes('decline')){
-    await env.DB.prepare("UPDATE matches SET provider_response='declined' WHERE id=?").bind(m.match_id).run();
-    await send(env,psid,'ঠিক আছে, ধন্যবাদ জানানোর জন্য।');
-    const notified=await notifyProvidersForRequest(env,m.request_id,1);
-    if(m.customer_psid) await sendSmart(env,m.customer_psid, notified?'আপডেট: আমরা পরের কাছের প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।':'আপডেট: এখনো কোনো প্রোভাইডার নিশ্চিত করেননি, আমরা চেষ্টা চালিয়ে যাচ্ছি, সাড়া পেলেই আপনাকে জানাবো।');
-    return true;
+  ).bind(psid, btn ? btn.matchId : 0, btn ? btn.matchId : 0, reqNo, reqNo).first();
+  if (!m) {
+    // Button for a match this provider does not own (forged/forwarded)
+    // or no match at all: no state change, no information leaked.
+    if (btn) return { handled: true, outcome: 'wrong_provider', toast: 'এই কাজটি আপনার জন্য নয়।' };
+    return no;
   }
-  // Ira: free until he says collect payment.
+  let decision: 'accept' | 'decline' | 'unclear';
+  if (btn) decision = btn.action === 'a' ? 'accept' : 'decline';
+  else {
+    const acc = String(await callAI(env, [{ role: 'system', content: 'Reply only accept, decline, or unclear: does provider accept or decline the job proposal? A greeting, question, thanks or unrelated message is unclear.' }, { role: 'user', content: String(text || '') }]) || '').toLowerCase();
+    decision = acc.includes('decline') ? 'decline' : acc.includes('accept') ? 'accept' : 'unclear';
+    if (decision === 'unclear') {
+      // Text accept against an already-taken request still gets the
+      // late message (existing behaviour), other unclear = AI path.
+      if (m.req_status === 'accepted' && !m.mobile_released_at && /কাজটি করবো|রাজি|করবো|accept/i.test(text)) decision = 'accept';
+      else return no;
+    }
+  }
+  const lateMsg = 'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানাবো।';
+  if (m.mobile_released_at && m.provider_response === 'interested') {
+    await send(env, psid, decision === 'accept'
+      ? 'আপনি ইতিমধ্যে এই কাজটি নিয়েছেন। অনুগ্রহ করে কাস্টমারকে ফোন করে কাজের সময় ঠিক করে নিন।'
+      : 'আপনি ইতিমধ্যে এই কাজটি নিয়েছেন, এখন আর বাতিল করা যাবে না। অনুগ্রহ করে কাস্টমারকে ফোন করুন।');
+    return { handled: true, outcome: 'duplicate_accept', toast: 'আপনি ইতিমধ্যে কাজটি নিয়েছেন।' };
+  }
+  if (m.provider_response === 'declined') {
+    await send(env, psid, 'আপনি আগেই জানিয়েছেন এই কাজটি করবেন না। পরের কাজ এলে জানাবো।');
+    return { handled: true, outcome: 'duplicate_decline', toast: 'আপনি আগেই না জানিয়েছেন।' };
+  }
+  if (m.req_status === 'cancelled' || m.req_status === 'done') {
+    await retireProposalMessages(env, m.request_id, { onlyMatchId: m.match_id, note: 'কাস্টমার সেবার অনুরোধটি বাতিল করেছেন। এই কাজটি আর করতে হবে না।' });
+    await send(env, psid, 'দুঃখিত, এই কাজটি আর নেই। কাস্টমার অনুরোধটি বাতিল করেছেন। পরের কাজ এলে জানাবো।');
+    return { handled: true, outcome: 'cancelled', toast: 'কাজটি আর নেই।' };
+  }
+  if (m.provider_response === 'expired' || m.provider_response === 'no_call') {
+    await retireProposalMessages(env, m.request_id, { onlyMatchId: m.match_id });
+    await send(env, psid, lateMsg);
+    return { handled: true, outcome: 'expired', toast: 'সময় শেষ, কাজটি অন্য প্রোভাইডারের কাছে গেছে।' };
+  }
+  if (m.req_status === 'accepted') {
+    await retireProposalMessages(env, m.request_id, { onlyMatchId: m.match_id });
+    await send(env, psid, lateMsg);
+    return { handled: true, outcome: 'late', toast: 'কাজটি অন্য প্রোভাইডার নিয়েছেন।' };
+  }
+  if (m.req_status !== 'open' && m.req_status !== 'informed') {
+    await send(env, psid, lateMsg);
+    return { handled: true, outcome: 'closed', toast: 'কাজটি আর খোলা নেই।' };
+  }
+  if (decision === 'decline') {
+    const upd = await env.DB.prepare("UPDATE matches SET provider_response='declined' WHERE id=? AND provider_response IS NULL AND mobile_released_at IS NULL").bind(m.match_id).run();
+    if (!upd.meta || upd.meta.changes === 0) {
+      await send(env, psid, 'আপনি আগেই জানিয়েছেন এই কাজটি করবেন না। পরের কাজ এলে জানাবো।');
+      return { handled: true, outcome: 'duplicate_decline', toast: 'আপনি আগেই না জানিয়েছেন।' };
+    }
+    await retireProposalMessages(env, m.request_id, { onlyMatchId: m.match_id, note: 'আপনি জানিয়েছেন এই কাজটি করবেন না। ধন্যবাদ।' });
+    await send(env, psid, 'ঠিক আছে, ধন্যবাদ জানানোর জন্য।');
+    const notified = await notifyProvidersForRequest(env, m.request_id, 1);
+    if (m.customer_psid) await sendSmart(env, m.customer_psid, notified ? 'আপডেট: আমরা পরের কাছের প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।' : 'আপডেট: এখনো কোনো প্রোভাইডার নিশ্চিত করেননি, আমরা চেষ্টা চালিয়ে যাচ্ছি, সাড়া পেলেই আপনাকে জানাবো।');
+    return { handled: true, outcome: 'declined', toast: 'ঠিক আছে, ধন্যবাদ।' };
+  }
+  // Accept. Ira: free until he says collect payment.
   const now = new Date().toISOString();
   const accUpd = await env.DB.prepare("UPDATE requests SET status='accepted', updated_at=? WHERE id=? AND status IN ('open','informed')").bind(now, m.request_id).run();
-  if (!accUpd.meta || accUpd.meta.changes === 0) { await send(env, psid, 'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানাবো।'); return true; }
+  if (!accUpd.meta || accUpd.meta.changes === 0) {
+    await retireProposalMessages(env, m.request_id, { onlyMatchId: m.match_id });
+    await send(env, psid, lateMsg);
+    return { handled: true, outcome: 'late', toast: 'কাজটি অন্য প্রোভাইডার নিয়েছেন।' };
+  }
   const addr = [m.address, m.area, m.upazila, m.district].filter(Boolean).join(', ');
   const provSent = await sendSmart(env, psid, 'ধন্যবাদ। কাস্টমারের তথ্য:\nনাম: ' + m.customer_name + '\nমোবাইল: ' + m.customer_mobile + '\nঠিকানা: ' + addr + '\nঅনুগ্রহ করে কাস্টমারকে ফোন করে কাজের সময় ঠিক করে নিন।');
   if (!provSent || !provSent.ok) {
-    // Mobile never reached provider: reopen, do not mark released.
+    // Mobile never reached provider: reopen, do not mark released,
+    // do not retire other proposals.
     await env.DB.prepare("UPDATE requests SET status='informed', updated_at=? WHERE id=?").bind(now, m.request_id).run();
     await failLog(env, 'accept_mobile_release', { psid, error: 'provider send failed via ' + (provSent && provSent.via) });
     if (m.customer_psid) await sendSmart(env, m.customer_psid, 'আপডেট: এখনো কোনো প্রোভাইডার নিশ্চিত করেননি, আমরা চেষ্টা চালিয়ে যাচ্ছি, সাড়া পেলেই আপনাকে জানাবো।');
-    return true;
+    return { handled: true, outcome: 'send_failed', toast: 'মেসেজ পাঠানো যায়নি, আবার চেষ্টা করুন।' };
   }
   await env.DB.prepare("UPDATE matches SET provider_response='interested', mobile_released_at=? WHERE id=?").bind(now, m.match_id).run();
-  const paddr=[m.provider_address,m.provider_area,m.provider_upazila,m.provider_district].filter(Boolean).join(', ');
-  if(m.customer_psid) await sendSmart(env,m.customer_psid,'সুখবর! একজন প্রোভাইডার আপনার কাজটি করতে রাজি হয়েছেন।\nপ্রোভাইডারের নাম: '+m.provider_name+'\nঠিকানা: '+paddr+'\nতিনি শীঘ্রই আপনাকে ফোন করে কাজের সময় ঠিক করে নেবেন।');
-  return true;
+  // Taken: delete/edit every other informed provider's proposal so no
+  // late accept tap remains; accepter's own proposal also retired.
+  await retireProposalMessages(env, m.request_id, {});
+  const paddr = [m.provider_address, m.provider_area, m.provider_upazila, m.provider_district].filter(Boolean).join(', ');
+  if (m.customer_psid) await sendSmart(env, m.customer_psid, 'সুখবর! একজন প্রোভাইডার আপনার কাজটি করতে রাজি হয়েছেন।\nপ্রোভাইডারের নাম: ' + m.provider_name + '\nঠিকানা: ' + paddr + '\nতিনি শীঘ্রই আপনাকে ফোন করে কাজের সময় ঠিক করে নেবেন।');
+  return { handled: true, outcome: 'accepted', toast: 'ধন্যবাদ, কাজটি আপনার।' };
 }
-
 
 
 // ---- Got-job two-sided confirmation + salary both sides (Ira 2026-12-21) ----
@@ -2626,8 +2828,43 @@ async function callFollowUp(env: Env){
  }
  return n;
 }
+
+// Auto-cancel (Ira 2026-12-29): urgent request still open/informed
+// after 24h, normal after 48h => cancel, tell customer in Bangla,
+// retire/delete provider proposals + scrub sessions. Accepted
+// requests are never auto-cancelled. Customer may reopen any time
+// with a new message/request. Atomic status update = duplicate
+// scheduled runs are safe (only the run that flips status notifies).
+const AUTO_CANCEL_VARIANTS = [
+  'দুঃখিত, এখনো কোনো সেবাদাতা পাওয়া যায়নি, তাই আপনার এই অনুরোধটি বন্ধ করা হচ্ছে। সেবা দরকার হলে আবার মেসেজ করুন, নতুন করে চেষ্টা করা হবে।',
+  'আপনার অনুরোধের জন্য এখনো সেবাদাতা পাওয়া যায়নি বলে অনুরোধটি বন্ধ করা হচ্ছে। দরকার হলে আবার মেসেজ করুন, আমরা নতুন করে খুঁজবো।',
+  'দুঃখিত, এই অনুরোধে এখনো সেবাদাতা পাওয়া যায়নি, তাই এটি বন্ধ করা হচ্ছে। সেবা লাগলে আবার মেসেজ পাঠান।',
+];
+let autoCancelCounter = 0;
+async function autoCancelStale(env: Env, nowMs = Date.now()) {
+  if (!env.DB) return 0;
+  await ensureMatches(env);
+  const reqs = (await env.DB.prepare(
+    "SELECT r.id,r.details,r.urgency,r.created_at,c.psid FROM requests r JOIN customers c ON c.id=r.customer_id WHERE r.status IN ('open','informed')"
+  ).all()).results || [];
+  let n = 0;
+  for (const r of reqs) {
+    const ageH = (nowMs - new Date(r.created_at).getTime()) / 3600000;
+    const urgent = r.urgency === 'urgent' || /জরুরি|urgent/i.test(String(r.details || ''));
+    if (ageH < (urgent ? 24 : 48)) continue;
+    const upd = await env.DB.prepare(
+      "UPDATE requests SET status='cancelled', updated_at=? WHERE id=? AND status IN ('open','informed')"
+    ).bind(new Date(nowMs).toISOString(), r.id).run();
+    if (!upd.meta || upd.meta.changes === 0) continue; // already handled
+    await env.DB.prepare("UPDATE matches SET provider_response='expired' WHERE request_id=? AND provider_response IS NULL AND mobile_released_at IS NULL").bind(r.id).run();
+    await retireProposalMessages(env, r.id, { note: 'সময় শেষ হওয়ায় এই কাজের অনুরোধটি বন্ধ করা হয়েছে। পরের কাজ এলে জানানো হবে।' });
+    if (r.psid) await sendSmart(env, r.psid, AUTO_CANCEL_VARIANTS[(autoCancelCounter++) % AUTO_CANCEL_VARIANTS.length]);
+    n++;
+  }
+  return n;
+}
 async function escalateStale(env: Env){
- if(!env.DB) return 0; await ensureMatches(env);
+ if(!env.DB) return 0; await ensureMatches(env); await autoCancelStale(env);
  const reqs=await env.DB.prepare("SELECT r.id,r.category_id,r.district,r.details,r.urgency,r.created_at,c.psid FROM requests r JOIN customers c ON c.id=r.customer_id WHERE r.status IN ('open','informed')").all();
  let n=0; const now=Date.now();
  for(const r of (reqs.results||[])){
@@ -2638,7 +2875,10 @@ async function escalateStale(env: Env){
   const key='esc:'+r.id+':'+bucket;
   if(env.STATE && await env.STATE.get(key)) continue;
   if(env.STATE) await env.STATE.put(key,'1',{expirationTtl:86400*7});
+  const prevMatches=(await env.DB.prepare("SELECT id FROM matches WHERE request_id=? AND provider_response IS NULL AND mobile_released_at IS NULL").bind(r.id).all()).results||[];
   const notified=await notifyProvidersForRequest(env,r.id);
+  if(notified>0){ for(const pm of prevMatches){ await env.DB.prepare("UPDATE matches SET provider_response='expired' WHERE id=? AND provider_response IS NULL").bind(pm.id).run();
+    await retireProposalMessages(env,r.id,{onlyMatchId:pm.id,note:'সময় শেষ হওয়ায় এই কাজের প্রস্তাবটি অন্য প্রোভাইডারের কাছে পাঠানো হয়েছে। পরের কাজ এলে জানানো হবে।'}); } }
   let cellProviders=0;
   try{ const pc=await env.DB.prepare('SELECT COUNT(*) AS n FROM providers p JOIN provider_categories pc ON pc.provider_id=p.id WHERE pc.category_id=? AND pc.district=? AND p.status=\'active\'').bind(r.category_id,r.district).first(); cellProviders=pc?pc.n:0; }catch{}
   if(r.psid) await sendSmart(env,r.psid, cellProviders>0
@@ -2701,7 +2941,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   const extra = p.role === 'provider' ? ',service_area,experience,mobile_confirmed,status,note,service_type,otp_bypass' : ',note,otp_bypass';
   const vals = [lead.psid, p.name, p.mobile, p.address, p.district, p.upazila, p.area, lead.at, lead.at];
   if (p.role === 'provider') vals.push(p.service_area, p.experience||null, lead.verified?1:0, 'active', p.note||null, (p.service_type==='individual'?'own_work':p.service_type)||null, lead.otp_bypass?1:0); else vals.push(p.note||null, lead.otp_bypass?1:0);
-  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET psid=COALESCE(excluded.psid,${table}.psid),name=excluded.name,address=COALESCE(excluded.address,${table}.address),district=excluded.district,upazila=COALESCE(excluded.upazila,${table}.upazila),area=COALESCE(excluded.area,${table}.area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,'+table+'.service_area),experience=COALESCE(excluded.experience,'+table+'.experience),note=COALESCE(excluded.note,'+table+'.note),service_type=COALESCE(excluded.service_type,'+table+'.service_type),mobile_confirmed=GREATEST('+table+'.mobile_confirmed,excluded.mobile_confirmed),otp_bypass=GREATEST(COALESCE('+table+'.otp_bypass,0),excluded.otp_bypass),status=CASE WHEN excluded.mobile_confirmed=1 OR excluded.otp_bypass=1 THEN \'active\' ELSE '+table+'.status END':',note=COALESCE(excluded.note,'+table+'.note),otp_bypass=GREATEST(COALESCE('+table+'.otp_bypass,0),excluded.otp_bypass)'}`).bind(...vals).run();
+  const r = await env.DB.prepare(`INSERT INTO ${table}(psid,name,mobile,address,district,upazila,area,created_at,updated_at${extra}) VALUES (${vals.map(()=>'?').join(',')}) ON CONFLICT(mobile) DO UPDATE SET psid=COALESCE(excluded.psid,${table}.psid),name=excluded.name,address=COALESCE(excluded.address,${table}.address),district=excluded.district,upazila=COALESCE(excluded.upazila,${table}.upazila),area=COALESCE(excluded.area,${table}.area),updated_at=excluded.updated_at${p.role==='provider'?',service_area=COALESCE(excluded.service_area,'+table+'.service_area),experience=COALESCE(excluded.experience,'+table+'.experience),note=COALESCE(excluded.note,'+table+'.note),service_type=COALESCE(excluded.service_type,'+table+'.service_type),mobile_confirmed=GREATEST('+table+'.mobile_confirmed,excluded.mobile_confirmed),otp_bypass=GREATEST(COALESCE('+table+'.otp_bypass,0),excluded.otp_bypass),status=CASE WHEN excluded.mobile_confirmed=1 OR excluded.otp_bypass=1 THEN \'active\' ELSE '+table+'.status END,cancelled_at=CASE WHEN excluded.mobile_confirmed=1 OR excluded.otp_bypass=1 THEN NULL ELSE '+table+'.cancelled_at END,notifications_enabled=CASE WHEN excluded.mobile_confirmed=1 OR excluded.otp_bypass=1 THEN 1 ELSE '+table+'.notifications_enabled END':',note=COALESCE(excluded.note,'+table+'.note),otp_bypass=GREATEST(COALESCE('+table+'.otp_bypass,0),excluded.otp_bypass),status=\'active\',cancelled_at=NULL,notifications_enabled=1'}`).bind(...vals).run();
   let rowId = r.meta && r.meta.last_row_id;
   if (!rowId || (r.meta && r.meta.changes === 0)) {
     const ex = await env.DB.prepare(`SELECT id FROM ${table} WHERE mobile=?`).bind(p.mobile).first();
@@ -2759,10 +2999,11 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
     // Matched provider(s) must actually be messaged, not only recorded.
     try { notified = await notifyProvidersForRequest(env, requestId); } catch (e: any) { console.log('notify providers fail', e.message); }
   }
+  if (env.STATE && lead.psid) { try { await env.STATE.delete('notify_off:' + lead.psid); } catch {} }
   if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
@@ -3224,17 +3465,122 @@ async function handlePrivacyRequest(env: Env, psid: string, text: string) {
   const cust = await env.DB.prepare('SELECT id,mobile FROM customers WHERE psid=?').bind(psid).first();
   const lead = await env.DB.prepare('SELECT id FROM lead_staging WHERE psid=? LIMIT 1').bind(psid).first().catch(() => null);
   if (!prov && !cust && !lead) {
-    await send(env, psid, 'এই Messenger অ্যাকাউন্টে আপনার কোনো সেবাদাতা/কাস্টমার রেজিস্ট্রেশন পাওয়া যায়নি। অন্য মোবাইল নম্বর দিয়ে রেজিস্ট্রেশন করে থাকলে সেই নম্বরটি লিখে জানান।');
+    await send(env, psid, (isTelegramPsid(psid) ? 'এই টেলিগ্রাম অ্যাকাউন্টে আপনার কোনো সেবাদাতা/কাস্টমার রেজিস্ট্রেশন পাওয়া যায়নি। অন্য মোবাইল নম্বর দিয়ে রেজিস্ট্রেশন করে থাকলে সেই নম্বরটি লিখে জানান।' : 'এই Messenger অ্যাকাউন্টে আপনার কোনো সেবাদাতা/কাস্টমার রেজিস্ট্রেশন পাওয়া যায়নি। অন্য মোবাইল নম্বর দিয়ে রেজিস্ট্রেশন করে থাকলে সেই নম্বরটি লিখে জানান।'));
     return true;
   }
   const mobileInText = (bnDigits(t).match(/01[3-9]\d{8}/) || [])[0];
   const knownMobiles = [prov?.mobile, cust?.mobile].filter(Boolean);
   if (mobileInText && knownMobiles.length && !knownMobiles.includes(mobileInText)) {
-    await send(env, psid, 'দেওয়া মোবাইল নম্বরটি এই Messenger অ্যাকাউন্টের রেজিস্ট্রেশনের সঙ্গে মিলছে না। নিরাপত্তার জন্য রেজিস্ট্রেশনের মোবাইল নম্বরটি ঠিকভাবে লিখুন।');
+    await send(env, psid, (isTelegramPsid(psid) ? 'দেওয়া মোবাইল নম্বরটি এই টেলিগ্রাম অ্যাকাউন্টের রেজিস্ট্রেশনের সঙ্গে মিলছে না। নিরাপত্তার জন্য রেজিস্ট্রেশনের মোবাইল নম্বরটি ঠিকভাবে লিখুন।' : 'দেওয়া মোবাইল নম্বরটি এই Messenger অ্যাকাউন্টের রেজিস্ট্রেশনের সঙ্গে মিলছে না। নিরাপত্তার জন্য রেজিস্ট্রেশনের মোবাইল নম্বরটি ঠিকভাবে লিখুন।'));
     return true;
   }
   await env.STATE.put('deleteconfirm:' + psid, String(Date.now()), { expirationTtl: 900 });
   await send(env, psid, 'আপনি কি নিশ্চিত যে কাছের সেবা থেকে আপনার সব তথ্য মুছে ফেলতে চান? মুছে ফেললে রেজিস্ট্রেশন, কাজ/অর্ডারের আপডেট ও কথোপকথনের ইতিহাস থাকবে না। নিশ্চিত করতে ১৫ মিনিটের মধ্যে লিখুন: হ্যাঁ, মুছে দিন');
+  return true;
+}
+
+
+// Registration cancellation (Ira 2026-12-29): user may cancel their
+// registration. Distinct from full data deletion (আমার তথ্য মুছে দিন,
+// hard delete) and নোটিফিকেশন বন্ধ (pause only): here provider/customer
+// rows are deactivated (status='cancelled', history kept in DB),
+// matching/notifications stop, open requests cancelled, proposals
+// retired+scrubbed. Two-step typed-text confirm only (Ira: no buttons for cancel/delete/opt-out).
+// Re-register later by messaging again (insert reactivates the row).
+async function activeRegistrations(env: Env, psid: string) {
+  await ensureFeatures(env);
+  const provs = (await env.DB.prepare(
+    "SELECT id FROM providers WHERE psid=? AND COALESCE(status,'active')<>'cancelled'").bind(psid).all()).results || [];
+  const custs = (await env.DB.prepare(
+    "SELECT id FROM customers WHERE psid=? AND COALESCE(status,'active')<>'cancelled'").bind(psid).all()).results || [];
+  return { provs, custs };
+}
+async function handleRegistrationCancel(env: Env, psid: string, text: string) {
+  if (!env.DB || !env.STATE) return false;
+  const t = String(text || '').trim();
+  const isYes = /^(হ্যাঁ,? বাতিল করুন|হ্যা,? বাতিল করুন|yes,? cancel( my)? registration)[।.! ]*$/i.test(t);
+  const isNo = /^(না,? থাকুক|না,? বাতিল করবেন না|no,? keep( it)?)[।.! ]*$/i.test(t);
+  const isRequest = /(রেজিস্ট্রেশন বাতিল|আমার রেজিস্ট্রেশন.*বাতিল|বাতিল.*রেজিস্ট্রেশন|cancel (my )?registration|registration cancel)/i.test(t)
+    && !/মুছে|ডিলিট|delete/i.test(t);
+  if (!isYes && !isNo && !isRequest) return false;
+  const pending = await env.STATE.get('regcancel:' + psid).catch(() => null);
+  if (isNo) {
+    if (!pending) return false; // generic "না" is not ours
+    await env.STATE.delete('regcancel:' + psid).catch(() => {});
+    await send(env, psid, 'ঠিক আছে, আপনার রেজিস্ট্রেশন আগের মতোই থাকলো। কোনো পরিবর্তন করা হয়নি।');
+    return true;
+  }
+  const { provs, custs } = await activeRegistrations(env, psid);
+  if (isRequest && !isYes) {
+    if (!provs.length && !custs.length) {
+      await send(env, psid, 'এই অ্যাকাউন্টে বাতিল করার মতো কোনো সক্রিয় রেজিস্ট্রেশন পাওয়া যায়নি। সেবা দিতে বা নিতে চাইলে মেসেজ করে রেজিস্ট্রেশন করুন।');
+      return true;
+    }
+    await env.STATE.put('regcancel:' + psid, String(Date.now()), { expirationTtl: 900 });
+    const roles = [provs.length ? 'সেবাদাতা' : '', custs.length ? 'কাস্টমার' : ''].filter(Boolean).join(' ও ');
+    await send(env, psid,
+      'আপনি কি আপনার ' + roles + ' রেজিস্ট্রেশন বাতিল করতে চান? বাতিল করলে কাজের প্রস্তাব/ম্যাচিং ও নোটিফিকেশন বন্ধ হবে, খোলা সেবার অনুরোধ বাতিল হবে। আপনার তথ্যের ইতিহাস মুছে যাবে না; পরে আবার মেসেজ করে নতুন করে রেজিস্ট্রেশন করতে পারবেন। সব তথ্য মুছতে চাইলে লিখুন: আমার তথ্য মুছে দিন। নিশ্চিত করতে লিখুন: হ্যাঁ, বাতিল করুন। না চাইলে লিখুন: না, থাকুক');
+    return true;
+  }
+  // Confirm (button or text). Wrong/duplicate confirm is safe.
+  if (!pending) {
+    await send(env, psid, (!provs.length && !custs.length)
+      ? 'আপনার কোনো সক্রিয় রেজিস্ট্রেশন নেই, তাই বাতিল করার কিছু নেই। আবার সেবা দিতে বা নিতে চাইলে মেসেজ করুন।'
+      : 'রেজিস্ট্রেশন বাতিলের কোনো অপেক্ষমাণ অনুরোধ পাওয়া যায়নি। বাতিল করতে চাইলে প্রথমে লিখুন: রেজিস্ট্রেশন বাতিল');
+    return true;
+  }
+  await env.STATE.delete('regcancel:' + psid).catch(() => {});
+  if (!provs.length && !custs.length) {
+    await send(env, psid, 'আপনার রেজিস্ট্রেশন ইতিমধ্যে বাতিল আছে। আবার সেবা দিতে বা নিতে চাইলে মেসেজ করে নতুন করে রেজিস্ট্রেশন করুন।');
+    return true;
+  }
+  await ensureMatches(env);
+  const now = new Date().toISOString();
+  // Customer side: cancel open/informed/accepted requests, retire proposals.
+  for (const c of custs) {
+    const open = (await env.DB.prepare(
+      "SELECT id FROM requests WHERE customer_id=? AND status IN ('open','informed','accepted')").bind(c.id).all()).results || [];
+    for (const req of open) {
+      const upd = await env.DB.prepare(
+        "UPDATE requests SET status='cancelled',updated_at=? WHERE id=? AND status IN ('open','informed','accepted')")
+        .bind(now, req.id).run();
+      if (upd.meta && upd.meta.changes > 0) {
+        try { await env.DB.prepare("UPDATE matches SET provider_response='expired' WHERE request_id=? AND provider_response IS NULL").bind(req.id).run(); } catch {}
+        try { await retireProposalMessages(env, req.id, { note: 'কাস্টমার রেজিস্ট্রেশন বাতিল করেছেন, তাই এই কাজের অনুরোধটি বন্ধ করা হয়েছে। পরের কাজ এলে জানানো হবে।' }); } catch {}
+      }
+    }
+  }
+  // Provider side: retire pending proposals; accepted job reopens for others.
+  for (const pr of provs) {
+    const mine = (await env.DB.prepare(
+      `SELECT mt.id AS match_id, mt.request_id, r.status AS req_status, c.psid AS customer_psid
+       FROM matches mt JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id
+       WHERE mt.provider_id=? AND r.status IN ('open','informed','accepted')`).bind(pr.id).all()).results || [];
+    for (const m of mine) {
+      try { await env.DB.prepare("UPDATE matches SET provider_response='expired' WHERE id=? AND provider_response IS NULL").bind(m.match_id).run(); } catch {}
+      try { await retireProposalMessages(env, m.request_id, { onlyMatchId: m.match_id, note: 'আপনার রেজিস্ট্রেশন বাতিল করা হয়েছে, তাই এই কাজের প্রস্তাবটি আর প্রযোজ্য নয়।' }); } catch {}
+      if (m.req_status === 'accepted') {
+        const upd = await env.DB.prepare(
+          "UPDATE requests SET status='informed',updated_at=? WHERE id=? AND status='accepted'").bind(now, m.request_id).run();
+        if (upd.meta && upd.meta.changes > 0) {
+          if (m.customer_psid) { try { await sendSmart(env, m.customer_psid, 'আপডেট: ওই সেবাদাতা আর available নন। আমরা অন্য কাছের সেবাদাতাদের জানাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।'); } catch {} }
+          try { await notifyProvidersForRequest(env, m.request_id, 1); } catch {}
+        }
+      }
+    }
+  }
+  for (const pr of provs) {
+    try { await env.DB.prepare("UPDATE providers SET status='cancelled',notifications_enabled=0,cancelled_at=?,updated_at=? WHERE id=?").bind(now, now, pr.id).run(); } catch {}
+  }
+  for (const c of custs) {
+    try { await env.DB.prepare("UPDATE customers SET status='cancelled',notifications_enabled=0,cancelled_at=?,updated_at=? WHERE id=?").bind(now, now, c.id).run(); } catch {}
+  }
+  try { await env.STATE.put('notify_off:' + psid, '1', { expirationTtl: 60 * 60 * 24 * 365 }); } catch {}
+  try { await env.STATE.delete('tgkb:' + psid); } catch {}
+  telegramKeyboardDonePsids.delete(psid); telegramContactKeyboardPsids.delete(psid);
+  const done = 'আপনার রেজিস্ট্রেশন বাতিল করা হয়েছে। এখন থেকে কাজের প্রস্তাব/ম্যাচিং ও নোটিফিকেশন পাঠানো হবে না, খোলা অনুরোধ বন্ধ করা হয়েছে। আপনার তথ্যের ইতিহাস আমাদের কাছে সংরক্ষিত আছে; পরে আবার সেবা দিতে বা নিতে চাইলে মেসেজ করে নতুন করে রেজিস্ট্রেশন করতে পারবেন।';
+  await send(env, psid, done);
+  try { await appendSession(env, psid, 'assistant', done); } catch {}
   return true;
 }
 
@@ -3250,6 +3596,7 @@ async function handleCancelRequest(env: Env, psid: string, text: string){
     for(const req of open){
       const provs=(await env.DB.prepare("SELECT DISTINCT p.psid FROM matches mt JOIN providers p ON p.id=mt.provider_id WHERE mt.request_id=? AND p.psid<>''").bind(req.id).all()).results||[];
       for(const pr of provs) { try{ await sendSmart(env,pr.psid,'কাস্টমার সেবার অনুরোধটি বাতিল করেছেন। এই কাজটি আর করতে হবে না।'); }catch{} }
+      try{ await retireProposalMessages(env,req.id,{note:'কাস্টমার সেবার অনুরোধটি বাতিল করেছেন। এই কাজটি আর করতে হবে না।'}); }catch{}
     }
     await send(env,psid,'আপনার সেবার অনুরোধ বাতিল করা হয়েছে। পরে দরকার হলে আবার জানাবেন।');return true;}
   return false;
@@ -3278,7 +3625,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
       stopTypingGuard(psid);
       return;
     }
-    const deterministic = [handlePrivacyRequest, handlePrivacyRequest, handleCancelRequest, handleSalaryReply,
+    const deterministic = [handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, handleSalaryReply,
       handleGotJobReply, handlePlaceActualReply, handlePlaceAnswer, handleCallConfirmation, handleProviderAccept];
     for (const handler of deterministic) {
       if (await handler(env, psid, text)) {
@@ -3746,6 +4093,24 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
   if (cb) {
     const chatId = cb.message?.chat?.id; const fromId = cb.from?.id;
     if (!chatId || cb.message?.chat?.type !== 'private' || cb.from?.is_bot) return;
+    const jobBtn = parseJobButton(String(cb.data || ''));
+    if (jobBtn) {
+      if (Number(chatId) !== Number(fromId)) {
+        await telegramApi(env, 'answerCallbackQuery', { callback_query_id: String(cb.id || ''), text: 'এই কাজটি আপনার জন্য নয়।', show_alert: true }).catch(() => {});
+        return;
+      }
+      const psid = 'tg:' + chatId;
+      const label = jobBtn.action === 'a' ? 'কাজটি করবো' : 'কাজটি করবো না';
+      await logChat(env, psid, 'user', label + ' (কাজ নম্বর ' + jobBtn.requestId + ')');
+      await appendSession(env, psid, 'user', label + ' (কাজ নম্বর ' + jobBtn.requestId + ')');
+      const r = await handleJobDecision(env, psid, String(cb.data || ''));
+      await telegramApi(env, 'answerCallbackQuery', { callback_query_id: String(cb.id || ''), text: r.toast || undefined, show_alert: r.outcome === 'wrong_provider' }).catch(() => {});
+      // Remove buttons from the tapped message (no-op if the proposal
+      // was already deleted by retireProposalMessages).
+      if (cb.message?.message_id) await telegramApi(env, 'editMessageReplyMarkup',
+        { chat_id: String(chatId), message_id: cb.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+      return;
+    }
     await telegramApi(env, 'answerCallbackQuery', { callback_query_id: String(cb.id || '') }).catch(() => {});
     const map: Record<string, string> = { seba_dibo: 'সেবা দেবো', seba_nibo: 'সেবা নেবো' };
     const text = map[String(cb.data || '')];
@@ -4024,9 +4389,9 @@ async function adminConversations(env: Env): Promise<Row> {
   const seen = new Set<string>();
   for (const r of rows) {
     seen.add(r.psid);
-    const last = await env.DB.prepare('SELECT role,text,at FROM chat_messages WHERE id=?').bind(r.last_id).first();
+    const last = await env.DB.prepare('SELECT role,text,at,deleted_at FROM chat_messages WHERE id=?').bind(r.last_id).first().catch(() => null);
     out.push({ psid: r.psid, channel: r.channel, message_count: Number(r.n),
-      last_role: last?.role || null, last_text: String(last?.text || '').slice(0, 200), last_at: last?.at || null,
+      last_role: last?.role || null, last_text: last?.deleted_at ? '[মুছে দেওয়া প্রস্তাব]' : String(last?.text || '').slice(0, 200), last_at: last?.at || null,
       registration: await inboxRegistration(env, r.psid) });
   }
   // Registered users with no logged chat yet (history backfills on open).
@@ -4048,8 +4413,10 @@ async function adminConversations(env: Env): Promise<Row> {
 async function adminConversation(env: Env, psid: string): Promise<Row> {
   await ensureFeatures(env);
   const rows = (await env.DB.prepare(
-    'SELECT id,role,text,at FROM chat_messages WHERE psid=? ORDER BY id ASC LIMIT 1000').bind(psid).all()).results || [];
-  let messages = rows.map((r: any) => ({ id: r.id, role: r.role, text: r.text, at: r.at, approximate: false }));
+    'SELECT id,role,text,at,deleted_at FROM chat_messages WHERE psid=? ORDER BY id ASC LIMIT 1000').bind(psid).all()).results || [];
+  let messages: Row[] = rows.map((r: any) => r.deleted_at
+    ? { id: r.id, role: r.role, text: '[মুছে দেওয়া প্রস্তাব]', at: r.at, approximate: false, deleted: true }
+    : { id: r.id, role: r.role, text: r.text, at: r.at, approximate: false, deleted: false });
   let backfilled = false;
   if (!messages.length && env.STATE) {
     let hist: any[] = [];
@@ -4484,7 +4851,7 @@ export default {
               await env.STATE.put(seenKey, '1', { expirationTtl: 86400 });
             }
             if (event.message && typeof event.message.text === 'string' && event.message.text.trim()) ctx.waitUntil(enqueueText(env, psid, event.message.text, mid));
-            else if (event.message && event.message.quick_reply && (event.message.quick_reply.payload || event.message.quick_reply.title)) ctx.waitUntil(enqueueText(env, psid, event.message.quick_reply.title || event.message.quick_reply.payload, mid));
+            else if (event.message && event.message.quick_reply && (event.message.quick_reply.payload || event.message.quick_reply.title)) ctx.waitUntil(enqueueText(env, psid, parseJobButton(String(event.message.quick_reply.payload || '')) ? event.message.quick_reply.payload : (event.message.quick_reply.title || event.message.quick_reply.payload), mid));
             else if (event.message) {
               // Photo/CV/audio/sticker/like/attachment without text: reply
               // asking for written info; never insert from photo (Ira).
