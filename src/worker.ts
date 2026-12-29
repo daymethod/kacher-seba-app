@@ -716,7 +716,9 @@ async function ensureFeatures(env: Env) {
     ['matches', 'pay_asked_at TEXT'], ['matches', 'pay_followed_at TEXT'], ['matches', 'pay_period TEXT'],
     ['matches', 'salary_provider_declined INTEGER DEFAULT 0'], ['matches', 'salary_customer_declined INTEGER DEFAULT 0'],
     ['matches', 'completion_provider_at TEXT'], ['matches', 'completion_customer_at TEXT'],
-    ['matches', 'completion_expected_provider TEXT'], ['matches', 'completion_expected_customer TEXT'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
+    ['matches', 'completion_expected_provider TEXT'], ['matches', 'completion_expected_customer TEXT'],
+    ['matches', 'completion_mismatch_at TEXT'], ['matches', 'completion_reasked_at TEXT'],
+    ['matches', 'completion_followup_at TEXT'], ['matches', 'completion_wont_at TEXT'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
     ['ai_retry', 'turn_key TEXT'], ['providers', 'notifications_enabled INTEGER DEFAULT 1'], ['customers', 'notifications_enabled INTEGER DEFAULT 1'],
     ['providers', 'otp_bypass INTEGER DEFAULT 0'], ['customers', 'otp_bypass INTEGER DEFAULT 0'],
     ['chat_messages', 'deleted_at TEXT'], ['customers', "status TEXT DEFAULT 'active'"],
@@ -2675,7 +2677,8 @@ function payAskMsg(matchId: number, period: string, followup = false, side = 'pr
 }
 const PAY_MATCH_SELECT = `mt.id,mt.request_id,mt.pay_confirmed_at,mt.pay_asked_at,mt.pay_followed_at,mt.pay_period,
       mt.salary_provider,mt.salary_customer,mt.salary_provider_declined,mt.salary_customer_declined,
-      mt.completion_provider_at,mt.completion_customer_at,
+      mt.completion_provider_at,mt.completion_customer_at,mt.completion_expected_provider,mt.completion_expected_customer,
+      mt.completion_mismatch_at,mt.completion_reasked_at,mt.completion_followup_at,mt.completion_wont_at,mt.provider_id,
       p.psid AS provider_psid,p.name AS provider_name,c.psid AS customer_psid,c.name AS customer_name,
       c.area AS customer_area,c.upazila AS customer_upazila,c.district AS customer_district,
       cat.name_bn AS service_name,r.created_at AS request_created_at`;
@@ -2717,6 +2720,81 @@ async function askPayBothSides(env: Env, matchId: number, nowMs = Date.now()) {
   }
   return true;
 }
+
+function parseExpectedFollowupAt(text: string, nowMs = Date.now()): string {
+  const t = bnDigits(String(text || ''));
+  const day = 86400000;
+  let ms: number | null = null;
+  const rel = t.match(/(\d+)\s*(দিন|সপ্তাহ|মাস)\s*(পর|পরে)/);
+  if (rel) ms = nowMs + Number(rel[1]) * (rel[2] === 'সপ্তাহ' ? 7 : rel[2] === 'মাস' ? 30 : 1) * day;
+  else if (/আগামীকাল|কালকে|কাল হবে/.test(t)) ms = nowMs + day;
+  else if (/পরশু/.test(t)) ms = nowMs + 2 * day;
+  else {
+    const iso = t.match(/(20\d{2})[-/](\d{1,2})[-/](\d{1,2})/);
+    const dmy = t.match(/(\d{1,2})[-/](\d{1,2})(?:[-/](20\d{2}))?/);
+    if (iso) ms = Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), 4, 0, 0);
+    else if (dmy && Number(dmy[1]) <= 31 && Number(dmy[2]) <= 12) {
+      const y = dmy[3] ? Number(dmy[3]) : new Date(nowMs).getUTCFullYear();
+      ms = Date.UTC(y, Number(dmy[2]) - 1, Number(dmy[1]), 4, 0, 0);
+      if (ms < nowMs - day && !dmy[3]) ms = Date.UTC(y + 1, Number(dmy[2]) - 1, Number(dmy[1]), 4, 0, 0);
+    }
+  }
+  // Follow up AFTER the expected date (next morning Dhaka ~10:00 =
+  // 04:00 UTC for explicit dates; relative = that many days later).
+  // Unparseable: 72h.
+  if (!ms || ms <= nowMs) ms = nowMs + PAY_FOLLOWUP_AFTER_MS;
+  return new Date(ms).toISOString();
+}
+async function fetchPayMatch(env: Env, matchId: number) {
+  return env.DB.prepare(`SELECT ${PAY_MATCH_SELECT},r.status AS request_status,r.category_id ${PAY_MATCH_JOINS} WHERE mt.id=?`).bind(matchId).first();
+}
+async function completionMismatchReask(env: Env, matchId: number, period: string) {
+  const m = await fetchPayMatch(env, matchId); if (!m) return false;
+  const now = new Date().toISOString();
+  await env.DB.prepare('UPDATE matches SET needs_review=1, completion_mismatch_at=COALESCE(completion_mismatch_at,?), completion_reasked_at=? WHERE id=?')
+    .bind(now, now, matchId).run();
+  await env.DB.prepare(`UPDATE requests SET status='accepted',updated_at=? WHERE id=? AND status='done'`).bind(now, m.request_id).run();
+  const job = period === 'monthly';
+  for (const [side, psid] of [['provider', m.provider_psid], ['customer', m.customer_psid]] as Array<[string, string | null]>) {
+    if (!psid) continue;
+    if (env.STATE) await env.STATE.put('salaryask:' + psid, JSON.stringify({ match_id: matchId, side, period }), { expirationTtl: 60 * 60 * 24 * 30 });
+    await sendSmart(env, psid, payAskContext(m, side)
+      + 'দুই পক্ষের তথ্য মিলছে না — এক পক্ষ বলেছেন ' + (job ? 'চাকরি হয়েছে' : 'কাজ সম্পূর্ণ হয়েছে')
+      + ', অন্য পক্ষ বলেছেন হয়নি। অনুগ্রহ করে আবার নিশ্চিত করে জানাবেন: '
+      + (job ? 'চাকরিটি কি হয়েছে? হয়ে থাকলে বেতন কত, না হয়ে থাকলে কবে হবে বা হবে না জানাবেন।'
+             : 'কাজটি কি সম্পূর্ণ হয়েছে? হয়ে থাকলে পারিশ্রমিক কত, না হয়ে থাকলে কবে হবে বা হবে না জানাবেন।'));
+  }
+  await failLog(env, 'completion_mismatch', { extra: { match_id: matchId, period } });
+  return true;
+}
+async function reopenCompletionWont(env: Env, matchId: number, side: string, period: string) {
+  const m = await fetchPayMatch(env, matchId); if (!m) return false;
+  const now = new Date().toISOString();
+  await env.DB.prepare(`UPDATE matches SET provider_response='completion_wont', completion_wont_at=?,
+    completion_mismatch_at=NULL WHERE id=?`).bind(now, matchId).run();
+  await env.DB.prepare(`UPDATE requests SET status='informed',updated_at=? WHERE id=? AND status IN ('accepted','filled','done')`)
+    .bind(now, m.request_id).run();
+  if (period === 'monthly') {
+    try { await env.DB.prepare(`UPDATE provider_categories SET employment_status='seeking',got_job_at=NULL,employer_customer_id=NULL
+      WHERE provider_id=? AND category_id=?`).bind(m.provider_id, m.category_id).run(); } catch {}
+  }
+  const otherSide = side === 'provider' ? 'customer' : 'provider';
+  const otherPsid = side === 'provider' ? m.customer_psid : m.provider_psid;
+  const job = period === 'monthly';
+  if (otherPsid) await sendSmart(env, otherPsid, payAskContext(m, otherSide)
+    + 'আপডেট: ' + (side === 'provider' ? 'সেবাদাতা' : 'কাস্টমার') + ' জানিয়েছেন '
+    + (job ? 'চাকরিটি হবে না' : 'কাজটি হবে না') + '। '
+    + (side === 'provider'
+      ? 'আমরা অন্য প্রোভাইডারদের কাছে প্রস্তাব পাঠাচ্ছি, কেউ রাজি হলেই আপনাকে জানাবো।'
+      : 'ধন্যবাদ, অনুরোধটি আবার খোলা হয়েছে।'));
+  if (env.STATE) {
+    if (m.provider_psid) await env.STATE.delete('salaryask:' + m.provider_psid);
+    if (m.customer_psid) await env.STATE.delete('salaryask:' + m.customer_psid);
+  }
+  try { await retireProposalMessages(env, m.request_id, { onlyMatchId: matchId, note: job ? 'এই চাকরিটি হবে না বলে জানানো হয়েছে।' : 'এই কাজটি হবে না বলে জানানো হয়েছে।' }); } catch {}
+  await notifyProvidersForRequest(env, m.request_id, 1);
+  return true;
+}
 async function payFollowUp(env: Env, nowMs = Date.now()) {
   if (!env.DB) return 0;
   await ensureFeatures(env); await ensureMatches(env);
@@ -2728,8 +2806,29 @@ async function payFollowUp(env: Env, nowMs = Date.now()) {
       if (age >= PAY_ASK_AFTER_MS && await askPayBothSides(env, m.id, nowMs)) n++;
       continue;
     }
+    // Expected-date follow-up: after the stated date (or 72h if
+    // unparseable, set at reply time), re-ask missing sides once.
+    if (m.completion_followup_at && nowMs >= new Date(m.completion_followup_at).getTime()) {
+      const period2 = m.pay_period || 'one_time';
+      const sides2: Array<[string, string | null, any, any, any]> = [
+        ['provider', m.provider_psid, m.salary_provider, m.salary_provider_declined, m.completion_provider_at],
+        ['customer', m.customer_psid, m.salary_customer, m.salary_customer_declined, m.completion_customer_at],
+      ];
+      const missing2 = sides2.filter(([, psid, amount, declined, doneAt]) =>
+        psid && Number(declined || 0) !== 1 && (!amount || !doneAt));
+      const upd2 = await env.DB.prepare('UPDATE matches SET completion_followup_at=NULL, pay_followed_at=? WHERE id=? AND completion_followup_at IS NOT NULL')
+        .bind(new Date(nowMs).toISOString(), m.id).run();
+      if (!upd2.meta || upd2.meta.changes === 0) continue;
+      for (const [side, psid] of missing2) {
+        if (env.STATE) await env.STATE.put('salaryask:' + psid, JSON.stringify({ match_id: m.id, side, period: period2 }), { expirationTtl: 60 * 60 * 24 * 30 });
+        await sendSmart(env, psid as string, payAskMsg(m.id, period2, true, side, m));
+      }
+      if (missing2.length) n++;
+      continue;
+    }
     // One follow-up only (72h bucket of existing schedule), missing
     // sides that have not declined; never repeat nagging.
+    if (m.completion_followup_at) continue; // expected date governs, not 72h bucket
     if (m.pay_followed_at || age < PAY_FOLLOWUP_AFTER_MS) continue;
     const period = m.pay_period || 'one_time';
     const sides: Array<[string, string | null, any, any, any]> = [
@@ -2780,12 +2879,32 @@ async function handleSalaryReply(env: Env, psid: string, text: string) {
   // Payment-not-fixed alone is NOT work-not-complete.
   const notComplete = !payNotFixed && /(সম্পূর্ণ হয়নি|সম্পূর্ণ হয়নি|শেষ হয়নি|শেষ হয়নি|কাজ হয়নি|কাজ হয়নি|চাকরি হয়নি|চাকরি হয়নি|এখনো হয়নি|এখনো হয়নি|হয়নি এখনো|বাকি আছে|শুরু হয়নি|শুরু হয়নি)/.test(t);
   const completeWord = /(সম্পূর্ণ হয়েছে|সম্পূর্ণ হয়েছে|শেষ হয়েছে|শেষ হয়েছে|কাজ হয়েছে|কাজ হয়েছে|চাকরি হয়েছে|চাকরি হয়েছে|শুরু হয়েছে|শুরু হয়েছে|পেয়েছি|পেয়েছি|^(হ্যাঁ|হ্যা|yes)[।.! ]*$)/i.test(t);
-  const markComplete = async () => {
+  const wont = /(কাজ|চাকরি)(টি|টা)?\s*(আর\s*)?হবে না|হবে না[^।]*(কাজ|চাকরি)|কাজটি করবো না|করতে পারবো না|করতে পারব না/.test(t);
+  if (wont) {
+    await reopenCompletionWont(env, q.match_id, side, q.period || 'one_time');
+    await send(env, psid, 'ঠিক আছে, নোট করা হয়েছে। ' + (q.period === 'monthly' ? 'চাকরিটি হবে না' : 'কাজটি হবে না')
+      + ' বলে অনুরোধটি আবার খোলা হয়েছে এবং অন্য পক্ষকে জানানো হয়েছে। ধন্যবাদ।');
+    return true;
+  }
+  // Returns 'done' | 'mismatch'. One complete + other not-complete =
+  // mismatch: needs_review, re-ask both, NOT done until resolved or
+  // a side confirms again after the re-ask.
+  const markComplete = async (): Promise<string> => {
     const now = new Date().toISOString();
+    const before = await fetchPayMatch(env, q.match_id);
+    const otherDone = side === 'provider' ? before?.completion_customer_at : before?.completion_provider_at;
+    const otherExpected = side === 'provider' ? before?.completion_expected_customer : before?.completion_expected_provider;
     await env.DB.prepare(`UPDATE matches SET ${doneCol}=COALESCE(${doneCol},?), ${expCol}=NULL WHERE id=?`).bind(now, q.match_id).run();
-    // Complete from either side => request done.
+    if (before?.completion_mismatch_at && before?.completion_reasked_at) {
+      // Confirmation after re-ask resolves the mismatch.
+      await env.DB.prepare('UPDATE matches SET completion_mismatch_at=NULL, completion_expected_provider=NULL, completion_expected_customer=NULL WHERE id=?').bind(q.match_id).run();
+    } else if (!otherDone && otherExpected) {
+      await completionMismatchReask(env, q.match_id, q.period || 'one_time');
+      return 'mismatch';
+    }
     await env.DB.prepare(`UPDATE requests SET status='done',updated_at=? WHERE id=(SELECT request_id FROM matches WHERE id=?) AND status IN ('accepted','filled')`)
       .bind(now, q.match_id).run();
+    return 'done';
   };
   // Decline to share payment: ঐচ্ছিক, recorded, no block, no more asks.
   // Plain না answers the completion question (not complete), not decline.
@@ -2799,7 +2918,21 @@ async function handleSalaryReply(env: Env, psid: string, text: string) {
   // Not complete: record expected date/reason (raw reply), request
   // NOT done, payment ask stays open, 72h follow-up re-asks.
   if (notComplete || /^(না|no)[।.! ]*$/i.test(t)) {
-    await env.DB.prepare(`UPDATE matches SET ${expCol}=? WHERE id=?`).bind(t.slice(0, 300), q.match_id).run();
+    const before = await fetchPayMatch(env, q.match_id);
+    const otherDone = side === 'provider' ? before?.completion_customer_at : before?.completion_provider_at;
+    const ownDone = side === 'provider' ? before?.completion_provider_at : before?.completion_customer_at;
+    await env.DB.prepare(`UPDATE matches SET ${expCol}=?, completion_followup_at=? WHERE id=?`)
+      .bind(t.slice(0, 300), parseExpectedFollowupAt(t), q.match_id).run();
+    if (before?.completion_mismatch_at && ownDone && !otherDone) {
+      // Complete side concedes after re-ask: mismatch resolved,
+      // request stays accepted, expected-date follow-up applies.
+      const clearCol = side === 'provider' ? 'completion_provider_at' : 'completion_customer_at';
+      await env.DB.prepare(`UPDATE matches SET ${clearCol}=NULL, completion_mismatch_at=NULL WHERE id=?`).bind(q.match_id).run();
+    } else if (otherDone && !before?.completion_mismatch_at) {
+      await completionMismatchReask(env, q.match_id, q.period || 'one_time');
+      await send(env, psid, 'ধন্যবাদ, আপনার তথ্য নোট করা হয়েছে। দুই পক্ষের তথ্য মিলিয়ে আবার নিশ্চিত করা হচ্ছে।');
+      return true;
+    }
     await send(env, psid, q.period === 'monthly'
       ? 'ঠিক আছে, নোট করা হয়েছে। চাকরি হয়ে গেলে বেতনসহ এখানে জানাবেন, ধন্যবাদ।'
       : 'ঠিক আছে, নোট করা হয়েছে। কাজ সম্পূর্ণ হলে পারিশ্রমিকসহ এখানে জানাবেন, ধন্যবাদ।');
@@ -2814,7 +2947,8 @@ async function handleSalaryReply(env: Env, psid: string, text: string) {
   }
   // Complete stated, no amount yet: done, payment ask stays open.
   if (!salary && completeWord) {
-    await markComplete();
+    const res = await markComplete();
+    if (res === 'mismatch') { await send(env, psid, 'ধন্যবাদ, আপনার তথ্য নোট করা হয়েছে। দুই পক্ষের তথ্য মিলিয়ে আবার নিশ্চিত করা হচ্ছে।'); return true; }
     await send(env, psid, 'ধন্যবাদ, সম্পূর্ণ হয়েছে নোট করা হয়েছে। ' + word + ' কত ' + (side === 'provider' ? 'পেয়েছেন' : 'দিয়েছেন') + ' জানালে রেকর্ডে থাকবে; বলতে না চাইলে লিখুন: বলতে চাই না।');
     return true;
   }
@@ -3421,7 +3555,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, numberHoldAsk, numberOkRetryMsg, callMissedRetryMsg, startNumberChangeOtp, applyNumberChange, handleNumberChangeRequest, handleNumberChangeOtpReply, handleContactNumberChange, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, markPayConfirmed, askPayBothSides, payFollowUp, payAskMsg, PAY_ASK_AFTER_MS, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, numberHoldAsk, numberOkRetryMsg, callMissedRetryMsg, startNumberChangeOtp, applyNumberChange, handleNumberChangeRequest, handleNumberChangeOtpReply, handleContactNumberChange, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, markPayConfirmed, askPayBothSides, payFollowUp, payAskMsg, PAY_ASK_AFTER_MS, parseExpectedFollowupAt, completionMismatchReask, reopenCompletionWont, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
