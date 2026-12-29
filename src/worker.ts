@@ -64,6 +64,14 @@ function otpEnabled(env: Env): boolean {
   const v = String((env as any).OTP_ENABLED ?? 'true').trim().toLowerCase();
   return !['false', '0', 'off', 'no'].includes(v);
 }
+// Ira 2026-12-29: OTP-off experiment ENDS for Telegram manual-mobile
+// registration. Typed mobile on Telegram always needs SMS OTP, even
+// while OTP_ENABLED=false; own contact-share is verified (no OTP).
+// Messenger is referral-only (no registration), so its OTP gate only
+// matters for legacy OTP_ENABLED=true paths.
+function otpRequiredFor(env: Env, psid?: string): boolean {
+  return isTelegramPsid(psid) ? true : otpEnabled(env);
+}
 const GRAPH = 'https://graph.facebook.com/v21.0';async function hmacHex(secret: string, raw: string): Promise<string> {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(raw));
@@ -87,6 +95,42 @@ function isTelegramPsid(psid?: string): boolean {
   return typeof psid === 'string' && psid.startsWith('tg:');
 }
 function telegramConfigured(env: Env): boolean { return !!env.TELEGRAM_BOT_TOKEN; }
+// Channel-correct wording (Ira 2026-12-29): Telegram users must never be
+// told work updates come by mobile message/Messenger, and vice versa.
+const MSG_WORK_LINE = 'কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়।';
+const TG_WORK_LINE = 'কাজের অনুরোধ বা আপডেট টেলিগ্রামে মেসেজ পাঠিয়ে জানানো হয়।';
+function workLineFor(psid?: string): string { return isTelegramPsid(psid) ? TG_WORK_LINE : MSG_WORK_LINE; }
+function channelWording(text: string, psid?: string): string {
+  let t = String(text || '');
+  if (isTelegramPsid(psid)) {
+    t = t.replace(/কাজের অনুরোধ বা আপডেট[^।\n]*(?:মোবাইল নাম্বারে মেসেজ|মেসেঞ্জারে)[^।\n]*জানানো হয়।/g, TG_WORK_LINE);
+    t = t.replace(/"?কাছের সেবা"?\s*ফেসবুক পেজের মেসেঞ্জার সহকারী/g, '"কাছের সেবা" টেলিগ্রাম সহকারী');
+    t = t.replace(/কাছের সেবা পেজের মেসেঞ্জার সহকারী/g, 'কাছের সেবা টেলিগ্রাম সহকারী');
+    t = t.replace(/ফেসবুক পেজের মেসেঞ্জার সহকারী/g, 'টেলিগ্রাম সহকারী');
+    t = t.replace(/মেসেঞ্জার সহকারী/g, 'টেলিগ্রাম সহকারী');
+    t = t.replace(/(?:https?:\/\/)?(?:fb\.me|m\.me)\/kacherseba\b/g, 't.me/kacherseba_bot');
+    t = t.replace(/Messenger-এ মেসেজ (করুন|পাঠান)/g, 'টেলিগ্রামে মেসেজ $1');
+    t = t.replace(/মেসেঞ্জারে মেসেজ (করুন|পাঠান)/g, 'টেলিগ্রামে মেসেজ $1');
+    t = t.replace(/ফেসবুক পেজে মেসেজ (করুন|পাঠান)/g, 'টেলিগ্রামে মেসেজ $1');
+  } else {
+    t = t.replace(/কাজের অনুরোধ বা আপডেট টেলিগ্রামে মেসেজ পাঠিয়ে জানানো হয়।/g, MSG_WORK_LINE);
+    t = t.replace(/"?কাছের সেবা"?\s*টেলিগ্রাম সহকারী/g, '"কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী');
+    // t.me/kacherseba_bot referral stays on Messenger (Ira 2026-12-29:
+    // no Messenger registration, refer to Telegram with link).
+  }
+  return t;
+}
+const TG_REFERRAL_VARIANTS = [
+  'ধন্যবাদ। এখন থেকে রেজিস্ট্রেশন ও সেবার কাজ টেলিগ্রামে হচ্ছে। অনুগ্রহ করে t.me/kacherseba_bot লিংকে গিয়ে Start চাপুন, তারপর সেবা দেবো বা সেবা নেবো বেছে নিয়ে সেখানেই মেসেজ করুন।',
+  'আপনার মেসেজ পেয়েছি। মেসেঞ্জারে এখন রেজিস্ট্রেশন করা হচ্ছে না — টেলিগ্রামে মেসেজ করুন: t.me/kacherseba_bot । Start চেপে সেবা দেবো / সেবা নেবো বেছে নিলেই সেখান থেকে এগোনো যাবে।',
+  'সেবা দিতে বা নিতে এখন টেলিগ্রাম বটে আসুন: t.me/kacherseba_bot । লিংকে ক্লিক করে Start চাপুন এবং সেবা দেবো বা সেবা নেবো বেছে নিয়ে আপনার তথ্য সেখানেই পাঠান।',
+  'ধন্যবাদ মেসেজ করার জন্য। নতুন রেজিস্ট্রেশন ও কাজের আপডেট এখন টেলিগ্রামে — t.me/kacherseba_bot লিংকে গিয়ে Start চাপুন, সেবা দেবো / সেবা নেবো বেছে নিন।',
+];
+let referralCounter = 0;
+function messengerReferralText(psid: string, statusLine?: string): string {
+  const v = TG_REFERRAL_VARIANTS[(referralCounter++) % TG_REFERRAL_VARIANTS.length];
+  return statusLine ? statusLine + '\n' + v : v;
+}
 let telegramCooldownUntil = 0; // Telegram 429 retry_after backoff (global, conservative)
 const telegramLastSendAt = new Map<string, number>();
 function sanitizeTgError(env: Env, msg: string): string {
@@ -122,11 +166,51 @@ async function telegramApi(env: Env, method: string, payload: Row): Promise<Row>
     return { ok: false, status: 0, error: sanitizeTgError(env, e.name + ': ' + e.message) };
   }
 }
-// Ira 2026-12-27 live test: role buttons stayed after সেবা দেবো/নেবো.
-// /start keyboard is one-time, and the next bot reply after a role/contact
-// choice explicitly removes the keyboard (also clears the old persistent
-// keyboard already shown to existing users).
+// Ira keyboard rules: role buttons remove after role chosen, but the
+// mobile contact-share button STAYS (contact-only keyboard, re-sent on
+// replies) until the mobile is verified (own contact-share or OTP
+// correct) or registration completes; only then remove_keyboard.
+// State persisted in KV tgkb:<psid> = contact|done (restart-safe).
 const telegramRemoveKeyboardNext = new Set<string>();
+const telegramContactKeyboardPsids = new Set<string>();
+const telegramKeyboardDonePsids = new Set<string>();
+const TG_CONTACT_KEYBOARD = { keyboard: [
+  [{ text: 'আমার মোবাইল নম্বর পাঠান', request_contact: true }],
+], resize_keyboard: true, one_time_keyboard: false, is_persistent: true };
+async function setTgKeyboardState(env: Env, psid: string, state: 'contact' | 'done') {
+  if (!isTelegramPsid(psid)) return;
+  if (state === 'contact') {
+    if (telegramKeyboardDonePsids.has(psid)) return;
+    if (env.STATE) { try { if (await env.STATE.get('tgkb:' + psid) === 'done') {
+      telegramKeyboardDonePsids.add(psid); return; } } catch {} }
+    telegramContactKeyboardPsids.add(psid); telegramRemoveKeyboardNext.delete(psid);
+  } else {
+    telegramKeyboardDonePsids.add(psid); telegramContactKeyboardPsids.delete(psid);
+    telegramRemoveKeyboardNext.add(psid);
+  }
+  if (env.STATE) { try { await env.STATE.put('tgkb:' + psid, state, { expirationTtl: 60 * 60 * 24 * 365 }); } catch {} }
+}
+async function telegramKeyboardMarkup(env: Env, psid: string, explicit?: Row): Promise<Row | undefined> {
+  if (explicit) return explicit;
+  if (telegramRemoveKeyboardNext.has(psid)) return { remove_keyboard: true };
+  if (telegramContactKeyboardPsids.has(psid)) return TG_CONTACT_KEYBOARD;
+  if (telegramKeyboardDonePsids.has(psid)) return undefined;
+  if (env.STATE) {
+    try {
+      const st = await env.STATE.get('tgkb:' + psid);
+      if (st === 'contact') { telegramContactKeyboardPsids.add(psid); return TG_CONTACT_KEYBOARD; }
+      if (st === 'done') { telegramKeyboardDonePsids.add(psid); return undefined; }
+    } catch {}
+  }
+  // Already-registered/verified users: clear any stale keyboard once.
+  try {
+    if (await verifiedRegistration(env, psid)) {
+      await setTgKeyboardState(env, psid, 'done');
+      return { remove_keyboard: true };
+    }
+  } catch {}
+  return undefined;
+}
 async function telegramSend(env: Env, psid: string, text: string, replyMarkup?: Row) {
   const chatId = psid.slice(3);
   if (!/^\d+$/.test(chatId)) return { ok: false, status: 0, error: 'bad_telegram_id' };
@@ -144,12 +228,12 @@ async function telegramSend(env: Env, psid: string, text: string, replyMarkup?: 
     telegramLastSendAt.set(psid, Date.now());
     const payload: Row = { chat_id: chatId, text: chunks[i] };
     if (i === chunks.length - 1) {
-      if (replyMarkup) payload.reply_markup = replyMarkup;
-      else if (telegramRemoveKeyboardNext.has(psid)) payload.reply_markup = { remove_keyboard: true };
+      const markup = await telegramKeyboardMarkup(env, psid, replyMarkup);
+      if (markup) payload.reply_markup = markup;
     }
     last = await telegramApi(env, 'sendMessage', payload);
     if (last.ok) {
-      if (!replyMarkup && i === chunks.length - 1) telegramRemoveKeyboardNext.delete(psid);
+      if (i === chunks.length - 1) telegramRemoveKeyboardNext.delete(psid);
       lastMessageSentAt.set(psid, Date.now());
       if (!WAITING_MSGS.includes(chunks[i])) lastRealMessageSentAt.set(psid, Date.now());
     } else {
@@ -429,7 +513,7 @@ async function maybeSmsFallback(env: Env, psid: string, text: string, forceImpor
   if (!mobile) { await appendSession(env, psid, 'assistant', '[SMS পাঠানো যায়নি: মোবাইল পাওয়া যায়নি] Messenger restricted'); return false; }
   const epKey = 'sms-restrict:' + psid + ':' + fbCooldownUntil(psid);
   if (env.STATE && await env.STATE.get(epKey)) return false;
-  const smsText = 'কাছের সেবা: আপনার মেসেজ পেয়েছি। Messenger-এ উত্তর দিতে সাময়িক সমস্যা হচ্ছে, আপনার তথ্য সংরক্ষণ করা হয়েছে। কিছুক্ষণ পর আবার Messenger-এ মেসেজ করুন: fb.me/kacherseba';
+  const smsText = 'কাছের সেবা: আপনার মেসেজ পেয়েছি। এখন রেজিস্ট্রেশন ও সেবার কাজ টেলিগ্রামে হচ্ছে: t.me/kacherseba_bot — Start চেপে সেবা দেবো বা সেবা নেবো বেছে নিন।';
   const ok = await sendSms(env, mobile, smsText);
   if (ok && env.STATE) await env.STATE.put(epKey, '1', { expirationTtl: 24 * 60 * 60 });
   await appendSession(env, psid, 'assistant', (ok ? '[SMS পাঠানো হয়েছে] ' : '[SMS পাঠানো যায়নি] ') + smsText);
@@ -460,6 +544,10 @@ function gatedSendResult(psid: string) {
     restricted: true, hard, cooldownUntil: fbCooldownUntil(psid) };
 }
 async function send(env: Env, psid: string, text: string) {
+  if (!manualSendPsids.has(psid)) text = channelWording(text, psid);
+  // Typing refresh stops BEFORE final reply (Ira 2026-12-29): no
+  // sendChatAction/typing_on after final message. Waiting msgs exempt.
+  if (!(typeof WAITING_MSGS !== 'undefined' && WAITING_MSGS.includes(text))) stopTypingGuard(psid);
   const res: any = isTelegramPsid(psid) ? await telegramSend(env, psid, text)
     : await withFbGraphLock(() => sendLocked(env, psid, text));
   if (res && res.ok) await logChat(env, psid, manualSendPsids.has(psid) ? 'manual' : 'assistant', text);
@@ -671,6 +759,26 @@ function parsePlaceAnswer(text: string, allowed: string[]): string[] {
 // messages are never logged. A 5s dedupe window stops the same outbound
 // being logged twice when several central points fire for one send.
 const WAITING_TEXTS = new Set(['I have received your message. Please wait a moment ...','Please wait for a while, your reply is being prepared ...','Please wait a little longer, we are sending your reply ...']);
+// Realtime admin-inbox events (Ira 2026-12-29): in-process bridge to
+// server.ts WebSocket broadcast. Payloads never carry mobiles/OTPs/secrets:
+// message text is mobile-masked here; inbox refetches full history via the
+// authenticated HTTP API when the open conversation changes.
+export type RealtimeEvent = { type: string; psid?: string; channel?: string; role?: string;
+  text?: string; at?: string; mobile_masked?: string | null; status?: string; method?: string };
+const realtimeListeners = new Set<(ev: RealtimeEvent) => void>();
+export function onRealtimeEvent(fn: (ev: RealtimeEvent) => void): () => void {
+  realtimeListeners.add(fn); return () => { realtimeListeners.delete(fn); };
+}
+function maskMobilesInText(t: string): string {
+  return String(t || '')
+    .replace(/(?:\+?880|0)1[3-9]\d{8}/g, m => '***' + m.slice(-3))
+    .replace(/[০-৯]{11}/g, m => '***' + m.slice(-3));
+}
+export function emitRealtime(ev: RealtimeEvent): void {
+  const safe: RealtimeEvent = { ...ev };
+  if (safe.text) safe.text = maskMobilesInText(safe.text).slice(0, 500);
+  for (const fn of realtimeListeners) { try { fn(safe); } catch {} }
+}
 const chatLogDedupe = new Map<string, number>();
 const manualSendPsids = new Set<string>();
 async function logChat(env: Env, psid: string, role: string, text: string) {
@@ -684,8 +792,11 @@ async function logChat(env: Env, psid: string, role: string, text: string) {
   if (chatLogDedupe.size > 5000) for (const [k, v] of chatLogDedupe) if (now - v > 60000) chatLogDedupe.delete(k);
   try {
     await ensureFeatures(env);
+    const channel = isTelegramPsid(psid) ? 'telegram' : 'messenger';
+    const at = new Date(now).toISOString();
     await env.DB.prepare('INSERT INTO chat_messages(psid,channel,role,text,at) VALUES (?,?,?,?,?)')
-      .bind(psid, isTelegramPsid(psid) ? 'telegram' : 'messenger', outRole, clean.slice(0, 8000), new Date(now).toISOString()).run();
+      .bind(psid, channel, outRole, clean.slice(0, 8000), at).run();
+    emitRealtime({ type: 'message', psid, channel, role: outRole, text: clean, at });
   } catch (e: any) { console.log('chat log fail', e.message); }
 }
 function validPsid(psid: string): boolean {
@@ -801,7 +912,7 @@ function missingInfoList(v: Row): string[] {
   if (!v.area) miss.push('এলাকা/গ্রাম');
   return miss;
 }
-function guardVerifiedOtpReply(reply: string, v: Row | null): string {
+function guardVerifiedOtpReply(reply: string, v: Row | null, psid?: string): string {
   if (!v || !reply || !asksForOtpCode(reply)) return reply;
   const kept = reply.split('\n').filter(l => !asksForOtpCode(l));
   let body = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
@@ -815,7 +926,7 @@ function guardVerifiedOtpReply(reply: string, v: Row | null): string {
   if (miss.length)
     return confirm + '\nশুধু এই তথ্যগুলো বাকি আছে:\n' + miss.map((m, i) => '১২৩৪৫৬৭৮৯'[i] + '. ' + m).join('\n');
   return confirm + (v.role === 'provider'
-    ? ' কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়।'
+    ? ' ' + workLineFor(psid)
     : ' উপযুক্ত সেবাদাতা পাওয়া গেলে বা কেউ রাজি হলে আমরা আপনাকে জানাবো।');
 }
 // OTP-off reply guard: never ask for a code, never claim one was sent,
@@ -853,7 +964,7 @@ const GUARD_LATIN_BN: Record<string,string> = {
   thana:'থানা', name:'নাম', please:'অনুগ্রহ করে', thanks:'ধন্যবাদ',
   information:'তথ্য', complete:'সম্পূর্ণ', verified:'যাচাই করা',
 };
-function guardOutputReply(reply: string, opts?: { otpOff?: boolean; userText?: string }): { text: string; actions: string[] } {
+function guardOutputReply(reply: string, opts?: { otpOff?: boolean; userText?: string; psid?: string }): { text: string; actions: string[] } {
   const actions: string[] = [];
   const note = (a: string) => { if (!actions.includes(a)) actions.push(a); };
   let t = stripToolMarkup(String(reply || ''));
@@ -952,6 +1063,7 @@ function guardOutputReply(reply: string, opts?: { otpOff?: boolean; userText?: s
     return true;
   }).join(' ')).join('\n');
   t = t.replace(/\n{3,}/g, '\n\n').trim();
+  if (opts?.psid) { const cw = channelWording(t, opts.psid); if (cw !== t) { t = cw; note('channel_wording'); } }
   if (!t) {
     note('emptied_fallback');
     t = 'ধন্যবাদ, আপনার তথ্য পেয়েছি। প্রয়োজনীয় তথ্য সম্পূর্ণ হলে রেজিস্ট্রেশন সম্পন্ন হবে।';
@@ -1039,8 +1151,11 @@ async function getRegistrationData(env: Env, psid: string): Promise<Row> {
       if (!cust.upazila) missing.push('thana');
       if (!cust.area) missing.push('area/village');
       out.found = true;
+      const custVerified = cust.mobile && env.STATE
+        ? !!(await env.STATE.get('verified:' + psid + ':' + normMobile(cust.mobile))) : false;
       out.customer = { name: cust.name, mobile_masked: maskMobile(cust.mobile),
-        otp_bypass: Number(cust.otp_bypass) === 1, registration_complete: Number(cust.otp_bypass) === 1,
+        otp_bypass: Number(cust.otp_bypass) === 1, mobile_confirmed: custVerified,
+        registration_complete: Number(cust.otp_bypass) === 1 || custVerified,
         district: cust.district, thana: cust.upazila, area: cust.area, address: cust.address,
         note: cust.note, missing_fields: missing,
         registered_at: cust.created_at, updated_at: cust.updated_at };
@@ -1178,11 +1293,11 @@ const AI_TOOLS = [
 ];
 function aiToolsFor(env: Env, psid?: string) {
   if (!psid) return AI_TOOLS.slice(0, 1);
-  return otpEnabled(env) ? AI_TOOLS : AI_TOOLS.filter(t => !['verify_otp', 'resend_otp'].includes(t.function.name));
+  return otpRequiredFor(env, psid) ? AI_TOOLS : AI_TOOLS.filter(t => !['verify_otp', 'resend_otp'].includes(t.function.name));
 }
 async function runAiTool(env: Env, psid: string, name: string, args: Row): Promise<string> {
   try {
-    if (!otpEnabled(env) && (name === 'verify_otp' || name === 'resend_otp'))
+    if (!otpRequiredFor(env, psid) && (name === 'verify_otp' || name === 'resend_otp'))
       return JSON.stringify({ ok: false, status: 'otp_disabled', sent: false });
     if (name === 'web_search') return (await webSearch(env, String(args?.query || ''))) || 'No result';
     if (name === 'get_registration_data') return JSON.stringify(await getRegistrationData(env, psid));
@@ -1311,6 +1426,7 @@ async function startSyncConversations(env: Env, cap = 5, waitUntil?: (p: Promise
 // fb.me/kacherseba instead, never ask reply to the sender number. Every
 // attempt is written into the AI session.
 async function sendSmart(env: Env, psid: string, text: string) {
+  text = channelWording(text, psid);
   if (env.STATE && await env.STATE.get('notify_off:' + psid)) return { via: 'opt_out', ok: false };
   if (isTelegramPsid(psid)) {
     // No 24h window / SMS fallback on Telegram: bot may message any user
@@ -1687,7 +1803,7 @@ PROVIDER INFORMATION: name, mobile number, which service they will give, service
 
 EXPERIENCE: Never ask about experience before you know the service, and never put experience in the first information list. Only after the provider states a service that needs experience — electrician, plumber, AC, refrigerator, gas stove, driver, security guard, caregiver, home tutor, car/motorcycle mechanic, welding — ask experience as a number of months or years.
 
-CUSTOMER INFORMATION: name, mobile number, which service they need, district, thana, এলাকা/গ্রাম, and full address. If they need a driver, pickup place, destination, date and time, and car type are required information, not optional; ask for whichever of those are still missing, together with name, mobile, district, thana, and এলাকা/গ্রাম. Do not treat the destination district as the customer's own district. Ask house/holding number and road only once; if given, take it, if not given it is fine, never ask again and again. District name alone is not enough; thana and এলাকা/গ্রাম are both required. Say thana only, never use upazila wording with the user. To ask the area, say: আপনার এলাকা/গ্রাম কোনটি?
+CUSTOMER INFORMATION: name, mobile number, district, thana, এলাকা/গ্রাম, and full address. A customer may register WITHOUT naming a service; service is required only for a service request, never block customer registration for missing service. If they need a driver, pickup place, destination, date and time, and car type are required information, not optional; ask for whichever of those are still missing, together with name, mobile, district, thana, and এলাকা/গ্রাম. Do not treat the destination district as the customer's own district. Ask house/holding number and road only once; if given, take it, if not given it is fine, never ask again and again. District name alone is not enough; thana and এলাকা/গ্রাম are both required. Say thana only, never use upazila wording with the user. To ask the area, say: আপনার এলাকা/গ্রাম কোনটি?
 
 ASKING FOR INFORMATION: When asking for registration information, use a numbered list with Bangla digits, for example: ১. নাম ২. মোবাইল নম্বর ৩. কোন সেবা দিবেন/নিবেন ৪. জেলা ৫. থানা ৬. এলাকা/গ্রাম ৭. সেবার এলাকা. Ask only for the items still missing; never ask again for information already given, never repeat the whole list again and again, and never put already-known name/mobile/service/district/thana/area back into the numbered missing list as if they were missing. If the service is already known and it is an experience-required service, include experience in the missing list if it is still missing, and include job vs own work if that is still unknown. Ask the user to send all the listed missing information together in one message; never say একে একে or এক এক করে (one by one). If you ask for anything extra beyond the required information, mark it ঐচ্ছিক (optional). Only check that the mobile number format is correct; do not ask the user to confirm "ঠিক আছে".
 
@@ -1715,10 +1831,23 @@ DATABASE FUNCTIONS: Never say you have no database access or cannot check. If th
 
 FINAL REMINDER: The user chats in Bangla, so your whole reply must be simple Bangla plain text only — no English sentences, no Banglish, no Russian, Spanish, or any other foreign words, except names, numbers, and known terms. No salam. No markdown.`;
 const OTP_ON_SECTION = `OTP RULES (only when OTP verification is enabled): At registration, first the mobile number format is checked, then the mobile number is verified with the OTP code sent by SMS; without the code, never say registration is complete. If the user says the code/SMS has not come, in any wording at all (even only আসেনি/পাইনি), tell them a code will be sent again; never demand an exact fixed sentence. Say a code was sent only after the SMS provider accepts it. If a customer's mobile was verified within the last 7 days, OTP is not needed again. If the user sends an OTP code, forwards the full SMS text, gives the code in Bangla digits, or gives the code inside a sentence, understand it yourself and call the verify_otp function with only the six-digit code, never the full message, and never write the code back in your reply. Reply according to the function result; unless the function says success, never say verification is complete. If the user says in any wording that the code/SMS has not come or asks to send the code again, call the resend_otp function; never demand an exact fixed sentence. If mobile_confirmed is true, OTP verification is complete and never ask for a code again.`;
-function systemPromptFor(env: Env): string {
-  if (otpEnabled(env))
-    return SYSTEM_PROMPT_OTP_OFF.replace(/OTP-OFF RULES[\s\S]*?(?=\n\nDATABASE FUNCTIONS)/, OTP_ON_SECTION);
-  return SYSTEM_PROMPT_OTP_OFF;
+function systemPromptFor(env: Env, psid?: string): string {
+  let prompt = otpRequiredFor(env, psid)
+    ? SYSTEM_PROMPT_OTP_OFF.replace(/OTP-OFF RULES[\s\S]*?(?=\n\nDATABASE FUNCTIONS)/, OTP_ON_SECTION)
+    : SYSTEM_PROMPT_OTP_OFF;
+  if (!isTelegramPsid(psid)) {
+    prompt += '\n\nMESSENGER REFERRAL RULE (Ira 2026-12-29): No registration on Messenger anymore. Never collect registration information (name/mobile/address/service details) on Messenger and never ask for it. Direct the user to Telegram: t.me/kacherseba_bot, press Start, choose সেবা দেবো or সেবা নেবো, and message/register there. Existing registered users may be told their known status, then referred to Telegram for new work/updates.';
+  }
+  if (isTelegramPsid(psid)) {
+    prompt = prompt
+      .replace('You are the Messenger assistant of the "কাছের সেবা" Facebook Page. Your identity in Bangla is: তুমি "কাছের সেবা" ফেসবুক পেজের মেসেঞ্জার সহকারী।',
+        'You are the Telegram assistant of "কাছের সেবা". Your identity in Bangla is: তুমি "কাছের সেবা" টেলিগ্রাম সহকারী। This user is on Telegram, not Messenger/Facebook: never tell them to message on Messenger or Facebook, never give fb.me/m.me links, continue here on Telegram.')
+      .replace(MSG_WORK_LINE, TG_WORK_LINE)
+      .replace('known terms such as OTP, SMS, WhatsApp, Facebook, Messenger',
+        'known terms such as OTP, SMS, WhatsApp, Telegram');
+    prompt += '\n\nTELEGRAM MOBILE VERIFICATION (Ira 2026-12-29): If the user shares their own mobile via the contact button, it is verified and no OTP code is needed. If they type the mobile number manually, SMS OTP verification is required before registration completes; the system sends the code and checks the code deterministically, so never ask the user to repeat a code you cannot see, never write a code back, and never say registration is complete before verification succeeds. If code SMS cannot be sent, say registration is not complete yet and they may retry or share their own number with the contact button.';
+  }
+  return prompt;
 }
 async function aiReply(env: Env, psid: string, text: string, state: ConversationState) {
   const verified = await verifiedRegistration(env, psid);
@@ -1732,8 +1861,7 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
   let catInfo='';
   try{ if(env.DB){ if(Date.now()-catInfoCache.at>10*60*1000){ const cs=await env.DB.prepare('SELECT name_bn FROM categories WHERE active=1 ORDER BY id').all(); const names=(cs.results||[]).map(c=>c.name_bn).filter(Boolean); if(names.length) catInfoCache={at:Date.now(),text:'আমাদের সেবার তালিকা: '+names.join(', ')+', আরও বিভিন্ন ধরনের সেবা। ব্যবহারকারী কী কী সেবা পাওয়া যায় জানতে চাইলে এই তালিকা থেকে সহজভাবে জানাও, তালিকার বাইরের সেবা বানিয়ে বলবে না।'}; } catInfo=catInfoCache.text; } }catch{}
   const messages = [
-    { role: 'system', content: systemPromptFor(env) },
-    ...(isTelegramPsid(psid) ? [{ role: 'system', content: 'CHANNEL: this user is chatting on Telegram, not Messenger. Same কাছের সেবা assistant, same rules. Never tell the user to message on Messenger/Facebook; continue here on Telegram.' }] : []),
+    { role: 'system', content: systemPromptFor(env, psid) },
     ...(catInfo?[{role:'system',content:catInfo}]:[]),
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
@@ -1746,7 +1874,7 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
   ];
   const out = await callAI(env, messages, psid, state.typingCallbacks);
   if (!out) return out;
-  const guarded = guardOutputReply(stripToolMarkup(out), { otpOff: !otpEnabled(env), userText: text });
+  const guarded = guardOutputReply(stripToolMarkup(out), { otpOff: !otpRequiredFor(env, psid), userText: text, psid });
   // Unknown operational info: AI says it will check -> email Ira (deduped
   // 6h per user+question), never guess. No mobile/OTP in email.
   if (/যাচাই করে জানাবো|খোঁজ নিয়ে জানাবো|জেনে জানাবো|will check and (inform|let you know)/i.test(guarded.text) && env.EMAIL_API_URL) {
@@ -1765,8 +1893,8 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
   }
   if (guarded.actions.length)
     await failLog(env, 'output_guard', { psid, error: guarded.actions.join(',') });
-  return otpEnabled(env) ? guardVerifiedOtpReply(guarded.text, verified)
-    : guardOtpOffReply(guardVerifiedOtpReply(guarded.text, verified));
+  return otpRequiredFor(env, psid) ? guardVerifiedOtpReply(guarded.text, verified, psid)
+    : guardOtpOffReply(guardVerifiedOtpReply(guarded.text, verified, psid));
 }
 const PAGE_CSS = `*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:linear-gradient(180deg,#ecfeff 0,#f0fdfa 42%,#fff7ed 100%);color:#134e4a;line-height:1.75}.wrap{max-width:920px;margin:0 auto;padding:22px 18px 48px}.nav{position:sticky;top:12px;z-index:5;display:flex;flex-wrap:wrap;gap:10px;justify-content:center;background:rgba(255,255,255,.9);backdrop-filter:blur(12px);border:1px solid #99f6e4;border-radius:999px;padding:10px;box-shadow:0 12px 32px rgba(15,118,110,.16)}.nav a{display:inline-block;text-decoration:none;font-weight:900;border:2px solid #0f766e;border-radius:999px;padding:13px 22px;color:#0f766e;background:#fff;font-size:17px;box-shadow:0 6px 16px rgba(15,118,110,.18)}.nav a.chat{background:#f97316;color:#fff}.nav a.active{background:#0f766e;color:#fff}.hero{margin-top:22px;background:radial-gradient(circle at top right,#2dd4bf 0,transparent 34%),linear-gradient(135deg,#0f766e,#115e59 58%,#134e4a);color:#fff;border-radius:32px;padding:44px 30px;text-align:center;box-shadow:0 22px 50px rgba(15,118,110,.28)}.brand{letter-spacing:3px;font-weight:900;color:#99f6e4;margin:0 0 10px}.hero h1{font-size:clamp(34px,6vw,56px);line-height:1.12;margin:0 0 14px}.hero p{max-width:720px;margin:0 auto;color:#ccfbf1;font-size:18px}.badge{display:inline-block;margin-top:20px;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:8px 16px;font-weight:700}.card{background:rgba(255,255,255,.96);border:1px solid #ccfbf1;border-radius:26px;padding:28px;margin-top:20px;box-shadow:0 14px 36px rgba(19,78,74,.09)}.card h2{margin:0 0 12px;color:#0f766e;font-size:26px;line-height:1.3}.card h3{color:#115e59;margin:20px 0 6px}.card p,.card li{font-size:16.5px}.card ul,.card ol{padding-left:24px}.callout{background:#fff7ed;border-left:6px solid #f97316;border-radius:18px;padding:18px 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}.mini{background:#f0fdfa;border:1px solid #99f6e4;border-radius:20px;padding:18px}.mini strong{color:#0f766e}.cta{text-align:center;background:linear-gradient(135deg,#fff7ed,#ecfeff)}.btn{display:inline-block;margin:8px;padding:14px 26px;border-radius:999px;background:#f97316;color:#fff;text-decoration:none;font-weight:900;box-shadow:0 12px 26px rgba(249,115,22,.28)}.btn.secondary{background:#0f766e;box-shadow:0 12px 26px rgba(15,118,110,.24)}footer{text-align:center;color:#527a76;margin-top:28px}footer a{color:#0f766e;font-weight:800;text-decoration:none;margin:0 8px}@media(max-width:640px){.nav{border-radius:24px}.nav a{padding:9px 13px}.hero{padding:34px 20px}.card{padding:22px 18px}}`;
 function infoPage(active: string, title: string, subtitle: string, body: string) {
@@ -1996,7 +2124,7 @@ async function handleProviderAccept(env: Env, psid: string, text: string) {
        AND (?=0 OR r.id=?)
      ORDER BY mt.informed_at DESC, mt.id DESC LIMIT 1`
   ).bind(psid, Number((String(text||'').match(/কাজ নম্বর\s*([0-9]+)/)||[])[1]||0), Number((String(text||'').match(/কাজ নম্বর\s*([0-9]+)/)||[])[1]||0)).first();
-  if (!m) { const closed=await env.DB.prepare("SELECT mt.id FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id WHERE p.psid=? AND mt.mobile_released_at IS NULL AND r.status='accepted' ORDER BY mt.informed_at DESC LIMIT 1").bind(psid).first(); if(closed && /কাজটি করবো|রাজি|করবো|accept/i.test(text)){ const dyn=await callAI(env,[{role:'system',content:'তুমি কাছের সেবা পেজের মেসেঞ্জার সহকারী। সহজ বাংলায় নিজের ভাষায় ছোট করে জানাও: এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানানো হবে। কোনো তৈরি বাক্য হুবহু ব্যবহার করবে না।'},{role:'user',content:String(text||'')}]); await send(env,psid,dyn ? guardOutputReply(dyn,{otpOff:!otpEnabled(env),userText:text}).text : 'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার নিয়েছেন, পরের কাজ এলে জানাবো।'); return true; } return false; }
+  if (!m) { const closed=await env.DB.prepare("SELECT mt.id FROM matches mt JOIN providers p ON p.id=mt.provider_id JOIN requests r ON r.id=mt.request_id WHERE p.psid=? AND mt.mobile_released_at IS NULL AND r.status='accepted' ORDER BY mt.informed_at DESC LIMIT 1").bind(psid).first(); if(closed && /কাজটি করবো|রাজি|করবো|accept/i.test(text)){ const dyn=await callAI(env,[{role:'system',content:(isTelegramPsid(psid)?'তুমি কাছের সেবা টেলিগ্রাম সহকারী।':'তুমি কাছের সেবা পেজের মেসেঞ্জার সহকারী।')+' সহজ বাংলায় নিজের ভাষায় ছোট করে জানাও: এই কাজটি অন্য প্রোভাইডার ইতিমধ্যে নিয়েছেন, পরের কাজ এলে জানানো হবে। কোনো তৈরি বাক্য হুবহু ব্যবহার করবে না।'},{role:'user',content:String(text||'')}]); await send(env,psid,dyn ? guardOutputReply(dyn,{otpOff:!otpEnabled(env),userText:text,psid}).text : 'ধন্যবাদ। এই কাজটি অন্য প্রোভাইডার নিয়েছেন, পরের কাজ এলে জানাবো।'); return true; } return false; }
   const acc=String(await callAI(env,[{role:'system',content:'Reply only accept, decline, or unclear: does provider accept or decline the job proposal? A greeting, question, thanks or unrelated message is unclear.'},{role:'user',content:String(text||'')} ])||'').toLowerCase();
   if(!/accept|decline/.test(acc)) return false;
   if(acc.includes('decline')){
@@ -2370,7 +2498,7 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
     }
     const last = await lastInboundAt(env, r.psid);
     if (last && nowMs - last > 24 * 60 * 60 * 1000) {
-      const res = await sendSmart(env, r.psid, 'আপনার আগের মেসেজের উত্তর দিতে দেরি হয়েছে। অনুগ্রহ করে আবার মেসেজ করুন, আমরা সাহায্য করবো।');
+      const res = await sendSmart(env, r.psid, isTelegramPsid(r.psid) ? 'আপনার আগের মেসেজের উত্তর দিতে দেরি হয়েছে। অনুগ্রহ করে আবার মেসেজ করুন, আমরা সাহায্য করবো।' : messengerReferralText(r.psid));
       if (res && res.ok) {
         await env.DB.prepare("UPDATE ai_retry SET status='expired' WHERE id=?").bind(r.id).run(); n++;
       } else if (res && res.via === 'sms') {
@@ -2383,9 +2511,10 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
     // Final fallback due (3 AI attempts used): deliver FALLBACK_MSG, and
     // keep retrying delivery (not AI) until it actually sends.
     if (Number(r.attempts) >= 3) {
-      const sent = await send(env, r.psid, FALLBACK_MSG);
+      const fbMsg = isTelegramPsid(r.psid) ? FALLBACK_MSG : messengerReferralText(r.psid);
+      const sent = await send(env, r.psid, fbMsg);
       if (sent && sent.ok) {
-        await appendSession(env, r.psid, 'assistant', FALLBACK_MSG);
+        await appendSession(env, r.psid, 'assistant', fbMsg);
         await env.DB.prepare("UPDATE ai_retry SET status='fallback' WHERE id=?").bind(r.id).run(); n++;
       } else await rescheduleSendFail(r, 'fallback');
       continue;
@@ -2409,7 +2538,9 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
       try { session = JSON.parse(await env.STATE.get('session:' + r.psid) || 'null'); } catch {}
     }
     const retryHistory = [...history, { role: 'user', content: retryText }];
-    const reply = await aiReply(env, r.psid, retryText, { history: retryHistory, session, summary, typingCallbacks: typingPhaseCallbacks(env, r.psid) });
+    const reply = isTelegramPsid(r.psid)
+      ? await aiReply(env, r.psid, retryText, { history: retryHistory, session, summary, typingCallbacks: typingPhaseCallbacks(env, r.psid) })
+      : messengerReferralText(r.psid);
     if (reply) {
       const clean = stripMarkdown(reply);
       const sent = await send(env, r.psid, clean);
@@ -2528,9 +2659,11 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   const validMobile = /^01[3-9]\d{8}$/.test(String(lead.mobile||''));
   if (p.role === 'customer' && !p.address && p.area && p.upazila && p.district)
     p.address = [p.area, p.upazila, p.district].join(', ');
-  const clear = (p.role === 'provider' || p.role === 'customer') && validMobile && p.name && p.service && p.district && p.upazila && p.area && (p.role !== 'customer' || p.address);
+  // Customer may register without naming a service (Ira 2026-12-29);
+  // provider service stays compulsory. Service only gates a request.
+  const clear = (p.role === 'provider' || p.role === 'customer') && validMobile && p.name && (p.role === 'customer' || p.service) && p.district && p.upazila && p.area && (p.role !== 'customer' || p.address);
   const status = clear ? 'imported' : 'needs_review';
-  const reason = clear ? null : [!validMobile && 'bad_mobile', !p.name && 'no_name', !p.service && 'no_service', !p.district && 'no_district', !p.upazila && 'no_thana', !p.area && 'no_area', p.role==='customer' && !p.address && 'no_address', !(p.role==='provider'||p.role==='customer') && 'unknown_role'].filter(Boolean).join(',');
+  const reason = clear ? null : [!validMobile && 'bad_mobile', !p.name && 'no_name', p.role==='provider' && !p.service && 'no_service', !p.district && 'no_district', !p.upazila && 'no_thana', !p.area && 'no_area', p.role==='customer' && !p.address && 'no_address', !(p.role==='provider'||p.role==='customer') && 'unknown_role'].filter(Boolean).join(',');
   // Later messages must update an existing registration (experience /
   // service_area / note / service_type), duplicate-checked by mobile,
   // filling/updating only with non-null chat-stated values.
@@ -2575,7 +2708,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
     rowId = ex && ex.id;
   }
   const hay = ((p.service || '') + '\n' + lead.full_info).toLowerCase();
-  const cats = await env.DB.prepare('SELECT id,name_bn,name_en FROM categories WHERE active=1').all();
+  const cats = p.service ? await env.DB.prepare('SELECT id,name_bn,name_en FROM categories WHERE active=1').all() : { results: [] };
   // Deterministic category match first (exact service name in chat);
   // AI category call only when ambiguous/none — saves a full AI traversal.
   let catList: any[] = [];
@@ -2587,7 +2720,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
       (c.name_bn && svc.includes(String(c.name_bn).toLowerCase())) ||
       (c.name_en && svc.includes(String(c.name_en).toLowerCase())));
   }
-  if (!catList.length) catList = await aiCategory(env, cats.results || [], hay);
+  if (!catList.length && p.service) catList = await aiCategory(env, cats.results || [], hay);
   const cat = catList[0]||null;
   let notified = 0; let requestId = null;
   let providerPlaces: string[] = parsePlaces(p.places);
@@ -2626,14 +2759,15 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
     // Matched provider(s) must actually be messaged, not only recorded.
     try { notified = await notifyProvidersForRequest(env, requestId); } catch (e: any) { console.log('notify providers fail', e.message); }
   }
+  if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handlePrivacyRequest, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handlePrivacyRequest, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
-  handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, handleTelegramUpdate, telegramSend, telegramApi, isTelegramPsid, telegramConfigured, __resetTelegramCooldown: () => { telegramCooldownUntil = 0; telegramLastSendAt.clear(); telegramLastTypingAt.clear(); }, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
+  channelWording, workLineFor, messengerReferralText, TG_REFERRAL_VARIANTS, MSG_WORK_LINE, TG_WORK_LINE, TG_CONTACT_KEYBOARD, setTgKeyboardState, handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, handleTelegramUpdate, telegramSend, telegramApi, isTelegramPsid, telegramConfigured, __resetTelegramCooldown: () => { telegramCooldownUntil = 0; telegramLastSendAt.clear(); telegramLastTypingAt.clear(); telegramRemoveKeyboardNext.clear(); telegramContactKeyboardPsids.clear(); telegramKeyboardDonePsids.clear(); }, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -2690,13 +2824,21 @@ const OTP_LIMIT_MSG='আজ এই মোবাইল নম্বরে অন�
 
 // Ask provider places AFTER registration completes (never blocks OTP).
 async function askProviderPlaces(env: Env, psid: string, providerId: number, categoryIds: number[]) {
+  // Once per registration, never re-ask (Ira 2026-12-29 repeat bug):
+  // DB places_known or KV asked-marker suppresses.
+  try {
+    const known = await env.DB.prepare('SELECT COUNT(*) c FROM provider_categories WHERE provider_id=? AND places_known=1').bind(providerId).first();
+    if (known && Number(known.c) > 0) return false;
+  } catch {}
+  if (env.STATE && await env.STATE.get('placeasked:' + psid + ':' + providerId)) return false;
   const allowed: string[] = [];
   for (const id of categoryIds || []) for (const c of (CATEGORY_PLACES[id] || 'H')) if (!allowed.includes(c)) allowed.push(c);
   if (!allowed.length || allowed.length === 1) {
     if (allowed.length === 1) await recordProviderPlaces(env, providerId, categoryIds, allowed);
     return false;
   }
-  if (env.STATE) await env.STATE.put('placeask:' + psid, JSON.stringify({ provider_id: providerId, category_ids: categoryIds, allowed }), { expirationTtl: 60 * 60 * 24 * 30 });
+  if (env.STATE) { await env.STATE.put('placeasked:' + psid + ':' + providerId, '1', { expirationTtl: 60 * 60 * 24 * 365 });
+    await env.STATE.put('placeask:' + psid, JSON.stringify({ provider_id: providerId, category_ids: categoryIds, allowed }), { expirationTtl: 60 * 60 * 24 * 30 }); }
   const list = allowed.map((c, i) => (i + 1) + '. ' + PLACE_BN[c]).join('\n');
   await send(env, psid, 'আপনি কোথায় সেবা দিবেন? একাধিক হলে সবগুলোর নম্বর লিখুন:\n' + list);
   return true;
@@ -2718,8 +2860,9 @@ async function handlePlaceAnswer(env: Env, psid: string, text: string) {
   const places = parsePlaceAnswer(text, q.allowed || []);
   if (!places.length) return false; // not a place answer; let AI handle
   await recordProviderPlaces(env, q.provider_id, q.category_ids, places);
+  await env.STATE.put('placeasked:' + psid + ':' + q.provider_id, '1', { expirationTtl: 60 * 60 * 24 * 365 });
   await env.STATE.delete('placeask:' + psid);
-  await send(env, psid, 'ধন্যবাদ, আপনার সেবার জায়গা নোট করা হয়েছে: ' + places.map(c => PLACE_BN[c]).join(', ') + '। কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়।');
+  await send(env, psid, 'ধন্যবাদ, আপনার সেবার জায়গা নোট করা হয়েছে: ' + places.map(c => PLACE_BN[c]).join(', ') + '। ' + workLineFor(psid));
   return true;
 }
 
@@ -2729,7 +2872,7 @@ async function handlePlaceAnswer(env: Env, psid: string, text: string) {
 // the six-digit code. This function only validates that code against
 // the pending hash, expiry and attempts, then inserts registration.
 async function verifyOtpCode(env: Env, psid: string, codeRaw: string): Promise<Row> {
-  if (!otpEnabled(env)) return { ok: false, status: 'otp_disabled', sent: false };
+  if (!otpRequiredFor(env, psid)) return { ok: false, status: 'otp_disabled', sent: false };
   const code = bnDigits(String(codeRaw || '')).replace(/[\s-]/g, '');
   if (!/^\d{6}$/.test(code)) return { ok: false, status: 'invalid_code_format' };
   if (!env.STATE) return { ok: false, status: 'no_state' };
@@ -2744,6 +2887,7 @@ async function verifyOtpCode(env: Env, psid: string, codeRaw: string): Promise<R
   }
   await env.STATE.delete('otp:' + psid);
   await env.STATE.put('verified:' + psid + ':' + normMobile(p.mobile), String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
+  await setTgKeyboardState(env, psid, 'done'); // OTP verified: remove keyboard
   if (p.lead) p.lead.verified = true;
   let res = null; try { res = await insertLeadD1(env, p.lead, p.parsed); } catch (e: any) { console.log('otp insert fail', e.message); }
   const missing = missingEssentialInfo(p.parsed || {}, (p.lead && p.lead.role) || 'unknown');
@@ -2819,9 +2963,9 @@ async function deterministicParsedFromConvo(env: Env, convo: string, role: strin
   }
   const det = extractKnownFields(convo);
   return { role, name: g(/নাম[ঃ:]\s*([^\n]+)/), mobile, district,
-    upazila: g(/থানা[ঃ:]\s*([^\n]+)/), area: g(/(?:গ্রাম|এলাকা)[ঃ:]\s*([^\n]+)/),
+    upazila: g(/থানা[ঃ:]\s*([^\n,]+)/) || g(/([^\n,]{2,40})\s*থানা(?:\s|,|।|$)/), area: g(/(?:গ্রাম|এলাকা)[ঃ:]\s*([^\n]+)/),
     address: g(/ঠিকানা[ঃ:]\s*([^\n]+)/) || g(/((?:বাসা|হোল্ডিং|রোড|সড়ক)[^\n]{3,80})/), service: serviceFromConvo(convo),
-    service_area: det.service_area || g(/কাজের এলাকা[ঃ:]\s*([^\n]+)/) || null,
+    service_area: det.service_area || g(/(?:কাজের এলাকা|সেবার এলাকা|সার্ভিস এলাকা|কাজ করবো)[ঃ:]\s*([^\n]+)/) || null,
     experience: det.experience || g(/অভিজ্ঞতা[ঃ:]\s*([^\n]+)/),
     note: det.note || null,
     service_type: /চাকরি|মাসিক বেতন/.test(convo) ? 'job' : null,
@@ -2837,6 +2981,16 @@ function missingEssentialInfo(parsed: Row, role: string): string[] {
   if (!parsed || !parsed.area) miss.push('এলাকা/গ্রাম');
   if (role === 'customer' && (!parsed || (!parsed.address && !(parsed.area && parsed.upazila && parsed.district)))) miss.push('পুরো ঠিকানা');
   return miss;
+}
+async function sendMissingOnce(env: Env, psid: string, miss: string[], reply: string, alreadyRegistered: boolean) {
+  if (!miss.length || alreadyRegistered) return false;
+  if (/রেজিস্ট্রেশন সম্পূর্ণ|আর কোনো তথ্য[^।\n]*লাগবে না|সব তথ্য পেয়েছি|তথ্য সম্পূর্ণ/.test(reply || '')) return false;
+  if (/^\s*[০-৯0-9]+[.।)]/m.test(reply || '')) return false;
+  const key = 'followup:' + psid + ':' + miss.join('|');
+  if (env.STATE && await env.STATE.get(key)) return false;
+  if (env.STATE) await env.STATE.put(key, '1', { expirationTtl: 60 * 60 * 24 * 7 });
+  await send(env, psid, numberedMissingMsg(miss));
+  return true;
 }
 function numberedMissingMsg(miss: string[]): string {
   return 'রেজিস্ট্রেশন সম্পূর্ণ করতে এই তথ্যগুলো বাকি আছে:\n' +
@@ -2877,11 +3031,27 @@ function guardCodeSentClaim(reply: string): string {
   const body = kept.join('\n').trim();
   return body || 'ধন্যবাদ, আপনার তথ্য পেয়েছি।';
 }
+function otpFailNotice(psid: string): string {
+  return isTelegramPsid(psid)
+    ? 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না, তাই রেজিস্ট্রেশন এখনো সম্পূর্ণ হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন, অথবা নিজের মোবাইল নম্বরটি কন্টাক্ট বাটন চেপে শেয়ার করুন।'
+    : 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।';
+}
+async function stageOtpIncomplete(env: Env, lead: Row, parsed: Row, reason: string) {
+  try {
+    if (!env.DB || !lead?.key) return;
+    await ensureFeatures(env);
+    await env.DB.prepare('INSERT OR IGNORE INTO lead_staging(kv_key,psid,role,mobile,full_info,at,status,parsed,reason) VALUES (?,?,?,?,?,?,?,?,?)')
+      .bind(lead.key, lead.psid, lead.role || parsed?.role || 'unknown', lead.mobile, lead.full_info || '',
+        lead.at || new Date().toISOString(), 'needs_review', JSON.stringify(parsed || {}), reason).run();
+  } catch (e: any) { console.log('stageOtpIncomplete fail', e.message); }
+}
 async function startOtpVerification(env: Env, psid: string, mobile: string, lead: Row, parsed: Row, opts: Row = {}): Promise<Row> {
-  if (!otpEnabled(env)) return { status: 'otp_disabled', sent: false };
+  if (!otpRequiredFor(env, psid)) return { status: 'otp_disabled', sent: false };
+  await setTgKeyboardState(env, psid, 'contact'); // typed mobile unverified: contact button stays
   const role = (lead && lead.role) || (parsed && parsed.role) || 'unknown';
   const verifiedAt = env.STATE ? Number(await env.STATE.get('verified:' + psid + ':' + normMobile(mobile)) || 0) : 0;
-  if (verifiedAt && (role !== 'customer' || Date.now() - verifiedAt < 7 * 24 * 60 * 60 * 1000))
+  const contactVerified = env.STATE ? !!(await env.STATE.get('contactverified:' + psid + ':' + normMobile(mobile))) : false;
+  if (verifiedAt && (role !== 'customer' || contactVerified || Date.now() - verifiedAt < 7 * 24 * 60 * 60 * 1000))
     return { status: 'verified', sent: false };
   let pendingOtp = null;
   try { pendingOtp = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
@@ -2889,8 +3059,9 @@ async function startOtpVerification(env: Env, psid: string, mobile: string, lead
     return { status: 'already_pending', sent: false };
   if (!env.SMS_API_KEY) {
     await failLog(env, 'sms_otp', { psid, error: 'sms_api_key_missing' });
-    if (!opts.noNotice) await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
-    return { status: 'no_key', sent: false };
+    await stageOtpIncomplete(env, lead, parsed, 'otp_sms_unavailable');
+    if (!opts.noNotice) await send(env, psid, otpFailNotice(psid));
+    return { status: 'no_key', sent: false, registration_complete: false };
   }
   if (!(await otpSendAllowed(env, psid, mobile))) {
     await failLog(env, 'otp_rate_limit', { psid, error: 'daily_limit_initial' });
@@ -2911,13 +3082,14 @@ async function startOtpVerification(env: Env, psid: string, mobile: string, lead
   }
   // Provider did not accept (no 202): no pending record, no sent claim.
   if (env.STATE) await env.STATE.delete('otp:' + psid);
-  if (!opts.noNotice) await send(env, psid, 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।');
-  return { status: 'send_failed', sent: false };
+  await stageOtpIncomplete(env, lead, parsed, 'otp_sms_failed');
+  if (!opts.noNotice) await send(env, psid, otpFailNotice(psid));
+  return { status: 'send_failed', sent: false, registration_complete: false };
 }
 // Ira 2026-12-22: AI decides resend intent and calls resend_otp;
 // no system resend detection before AI. This only sends/creates code.
 async function resendOtp(env: Env, psid: string): Promise<Row> {
-  if (!otpEnabled(env)) return { ok: false, status: 'otp_disabled', sent: false };
+  if (!otpRequiredFor(env, psid)) return { ok: false, status: 'otp_disabled', sent: false };
   if (!env.STATE) return { ok: false, status: 'no_state', sent: false };
   let p = null; try { p = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
   if (!p) {
@@ -2939,6 +3111,59 @@ async function resendOtp(env: Env, psid: string): Promise<Row> {
   const sent = await sendOtpSms(env, p.mobile, code);
   if (sent) await otpSendRecord(env, psid, p.mobile);
   return { ok: sent, status: sent ? 'sent' : 'send_failed', sent };
+}
+
+// Deterministic Telegram OTP entry (Ira 2026-12-29, safest route):
+// code/resend never reach the AI, session history or chat_messages.
+// Returns true when consumed. Messenger keeps the AI-tool route.
+function extractOtpCandidate(text: string): string | null {
+  const t = bnDigits(String(text || '')).replace(/(\+?880|0)1[3-9]\d{8}/g, ' ');
+  const m = t.match(/(?:^|\D)(\d{6})(?:\D|$)/);
+  return m ? m[1] : null;
+}
+async function handleTelegramOtpReply(env: Env, psid: string, text: string): Promise<boolean> {
+  if (!isTelegramPsid(psid) || !env.STATE) return false;
+  let pend = null; try { pend = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
+  const code = extractOtpCandidate(text);
+  const reply = async (msg: string) => {
+    await appendSession(env, psid, 'user', '[যাচাই কোড পাঠানো হয়েছে]');
+    const sent: any = await send(env, psid, msg);
+    if (sent && sent.ok) await appendSession(env, psid, 'assistant', msg);
+    return true;
+  };
+  if (pend && isOtpResendRequest(text)) {
+    const r = await resendOtp(env, psid);
+    if (r.sent) return reply('নতুন যাচাই কোড আবার SMS পাঠানো হয়েছে। অনুগ্রহ করে কোডটি এখানে পাঠান।');
+    if (r.status === 'wait_one_minute') return reply('এক মিনিট পর আবার কোড পাঠানো যাবে। অনুগ্রহ করে একটু অপেক্ষা করুন।');
+    if (r.status === 'resend_limit' || r.status === 'rate_limited')
+      return reply('আজ অনেকবার যাচাই কোড পাঠানো হয়েছে। অনুগ্রহ করে আগামীকাল আবার চেষ্টা করুন, অথবা নিজের মোবাইল নম্বরটি কন্টাক্ট বাটন চেপে শেয়ার করুন।');
+    return reply(otpFailNotice(psid));
+  }
+  if (pend && code) {
+    const r = await verifyOtpCode(env, psid, code);
+    if (r.ok) {
+      const miss: string[] = Array.isArray(r.missing) ? r.missing : [];
+      const done = await reply(miss.length
+        ? 'ধন্যবাদ, মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। রেজিস্ট্রেশন সম্পূর্ণ করতে এই তথ্যগুলো বাকি আছে:\n' +
+          miss.map((x: string, i: number) => '১২৩৪৫৬৭৮৯'[i] + '. ' + x).join('\n')
+        : 'ধন্যবাদ, মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে এবং আপনার রেজিস্ট্রেশন সম্পূর্ণ হয়েছে। ' + workLineFor(psid));
+      if (!miss.length && r.provider_id && !r.places_known)
+        await askProviderPlaces(env, psid, r.provider_id, r.category_ids || []);
+      return done;
+    }
+    if (r.status === 'wrong_code')
+      return reply('কোডটি সঠিক নয়। অনুগ্রহ করে SMS-এর কোডটি আবার যাচাই করে পাঠান।');
+    if (r.status === 'expired')
+      return reply('কোডটির মেয়াদ শেষ। নতুন কোড পেতে লিখুন: আসেনি — অথবা নিজের মোবাইল নম্বরটি কন্টাক্ট বাটন চেপে শেয়ার করুন।');
+    if (r.status === 'too_many_attempts')
+      return reply('অনেকবার ভুল কোড দেওয়া হয়েছে। নতুন কোড পেতে মোবাইল নম্বরটি আবার পাঠান, অথবা কন্টাক্ট বাটন চেপে নিজের নম্বর শেয়ার করুন।');
+    return reply('দুঃখিত, যাচাই সম্পন্ন করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।');
+  }
+  if (!pend && /^\d{6}$/.test(bnDigits(text).trim())) {
+    const v = await verifiedRegistration(env, psid).catch(() => null);
+    if (!v) return reply('এই মুহূর্তে কোনো যাচাই কোড অপেক্ষমাণ নেই, অথবা কোডটির মেয়াদ শেষ। মোবাইল নম্বরটি আবার পাঠালে নতুন কোড পাঠানো হবে, অথবা কন্টাক্ট বাটন চেপে নিজের নম্বর শেয়ার করুন।');
+  }
+  return false;
 }
 
 // User data deletion + notification opt-out (Meta policy pages promise
@@ -3034,7 +3259,8 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   const turn = turnKey || ('t' + receivedAt);
   const text = String(textRaw || '').trim();
   if (!text) return;
-  await logChat(env, psid, 'user', text);
+  const otpCodeTurn = isTelegramPsid(psid) && !!extractOtpCandidate(text);
+  await logChat(env, psid, 'user', otpCodeTurn ? '[যাচাই কোড পাঠানো হয়েছে]' : text);
   // Waiting timer from receipt (enqueue already started it; reuse).
   const guard = waitingGuardFor(env, psid, receivedAt, text, turn);
   await senderAction(env, psid, 'mark_seen');
@@ -3046,6 +3272,12 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
   let replySent = false;
   try {
     if (env.STATE) await env.STATE.put('lastin:' + psid, String(receivedAt), { expirationTtl: 60 * 60 * 24 * 365 });
+    if (await handleTelegramOtpReply(env, psid, text)) {
+      guard.stopped = true; guard.stoppedReason = 'done'; guard.awaitingRetry = false;
+      if (guard.timer) clearTimeout(guard.timer);
+      stopTypingGuard(psid);
+      return;
+    }
     const deterministic = [handlePrivacyRequest, handlePrivacyRequest, handleCancelRequest, handleSalaryReply,
       handleGotJobReply, handlePlaceActualReply, handlePlaceAnswer, handleCallConfirmation, handleProviderAccept];
     for (const handler of deterministic) {
@@ -3063,6 +3295,33 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
         }
         return;
       }
+    }
+    if (!isTelegramPsid(psid)) {
+      // Ira 2026-12-29: NO registration on Messenger; refer to Telegram.
+      // Deterministic rotating variants, zero AI, no insert/request.
+      // Existing registered status question: status + referral.
+      let statusLine: string | undefined;
+      if (/রেজিস্ট্রেশন|স্ট্যাটাস|status|আমার তথ্য|কাজ পেয়েছি|আপডেট/i.test(text)) {
+        const v = await verifiedRegistration(env, psid).catch(() => null);
+        if (v) statusLine = 'আপনার রেজিস্ট্রেশন আমাদের কাছে আছে' + (v.service ? ' (' + v.service + ')' : '') + '। নতুন কাজ ও আপডেটের জন্য টেলিগ্রামে যুক্ত হোন।';
+      }
+      const referral = messengerReferralText(psid, statusLine);
+      if (isSendRestricted(psid)) {
+        guard.stopped = true; guard.stoppedReason = 'restricted'; guard.awaitingRetry = false;
+        if (guard.timer) clearTimeout(guard.timer);
+        stopTypingGuard(psid);
+        try { await scheduleAiRetry(env, psid, text, { nextAt: fbCooldownUntil(psid), turnKey: turn }); } catch {}
+        try { await maybeSmsFallback(env, psid, text); } catch {}
+        return;
+      }
+      guard.stopped = true; guard.stoppedReason = 'done'; guard.awaitingRetry = false;
+      if (guard.timer) clearTimeout(guard.timer);
+      stopTypingGuard(psid);
+      await appendSession(env, psid, 'user', text);
+      const sentRef: any = await send(env, psid, referral);
+      if (sentRef && sentRef.ok) await appendSession(env, psid, 'assistant', referral);
+      else { try { await scheduleAiRetry(env, psid, text, { turnKey: turn }); } catch {} }
+      return;
     }
     if (isSendRestricted(psid)) {
       // Restricted (incl. hard 2022): do not burn AI or Graph calls.
@@ -3125,7 +3384,7 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     reply = stripMarkdown(reply);
     // Never claim a code was sent before deterministic OTP actually sends
     // it (provider 202). Pending/verified state is the only exception.
-    if (!otpEnabled(env)) reply = guardOtpOffReply(reply);
+    if (!otpRequiredFor(env, psid)) reply = guardOtpOffReply(reply);
     try {
       const earlyMobile = findMobileInText(history.filter(h => h.role === 'user').map(h => h.content || '').join('\n'));
       let codeAlreadySent = false;
@@ -3134,7 +3393,12 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
         codeAlreadySent = !!(pend && normMobile(pend.mobile) === normMobile(earlyMobile) && Date.now() < pend.exp) ||
           !!(await env.STATE.get('verified:' + psid + ':' + normMobile(earlyMobile)));
       }
-      if (otpEnabled(env) && !codeAlreadySent) reply = guardCodeSentClaim(reply);
+      if (otpRequiredFor(env, psid) && !codeAlreadySent) reply = guardCodeSentClaim(reply);
+    } catch {}
+    try {
+      if (isTelegramPsid(psid) && env.STATE && await env.STATE.get('otp:' + psid))
+        reply = reply.replace(/রেজিস্ট্রেশন সম্পূর্ণ হয়েছে/g, 'রেজিস্ট্রেশন এখনো সম্পূর্ণ হয়নি, যাচাই বাকি আছে')
+          .replace(/রেজিস্ট্রেশন সম্পন্ন হয়েছে/g, 'রেজিস্ট্রেশন এখনো সম্পন্ন হয়নি, যাচাই বাকি আছে');
     } catch {}
     if (waitingSent && !(history[history.length - 1] || {}).content?.includes(WAITING_MSG))
       history.push({ role: 'assistant', content: WAITING_MSG });
@@ -3198,22 +3462,22 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     const detParsed = await deterministicParsedFromConvo(env, userConvo, role, m[0]);
     if (parsedNow) for (const k of ['name','district','upazila','area','service','service_area','experience','note','service_type'])
       if (!parsedNow[k] && detParsed[k]) parsedNow[k] = detParsed[k];
-    const complete = parsedNow && parsedNow.name && parsedNow.district && (parsedNow.upazila || parsedNow.area) && parsedNow.service && parsedNow.role !== 'unknown';
+    const complete = parsedNow && parsedNow.name && parsedNow.district && (parsedNow.upazila || parsedNow.area) && (parsedNow.role === 'customer' || parsedNow.service) && parsedNow.role !== 'unknown';
     const singleFull = text.split('\n').filter(l => l.trim()).length >= 4;
     const leadRole = (parsedNow && parsedNow.role && parsedNow.role !== 'unknown') ? parsedNow.role : role;
     // Enough context: clear intent + service + location across history,
     // mobile format-valid. Explicit code/resend ask with known mobile
     // also triggers, even if parse/registration is still incomplete.
-    const contextEnough = leadRole !== 'unknown' && !!(parsedNow && parsedNow.service) &&
+    const contextEnough = leadRole !== 'unknown' && !!(parsedNow && (leadRole === 'customer' || parsedNow.service)) &&
       !!(parsedNow && (parsedNow.district || parsedNow.upazila || parsedNow.area));
     const explicitCode = false; // Ira 2026-12-22: AI handles OTP/resend via tools; no system OTP detection
     if (!(complete || singleFull || contextEnough || explicitCode)) {
       // Truly missing essential info: ask numbered missing list only
       // (when mobile was just supplied or a code was asked for), and
       // promise no code. Skip if AI reply already gave a numbered list.
-      if ((explicitCode || findMobileInText(text)) && !/^\s*[০-৯0-9]+[.।)]/m.test(reply)) {
+      if (explicitCode || findMobileInText(text)) {
         const miss = missingEssentialInfo(parsedNow || {}, leadRole);
-        if (miss.length) await send(env, psid, numberedMissingMsg(miss));
+        await sendMissingOnce(env, psid, miss, reply, !!verifiedRow);
       }
       return;
     }
@@ -3227,20 +3491,22 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     // false, complete essential information inserts immediately with
     // mobile_confirmed=0 and otp_bypass=1; no SMS and no code notice.
     const verifiedAt = env.STATE ? Number(await env.STATE.get('verified:'+psid+':'+normMobile(m[0]))||0) : 0;
-    const verified = verifiedAt && (leadRole!=='customer' || Date.now()-verifiedAt < 7*24*60*60*1000);
-    if (!otpEnabled(env) && !verified) {
-      const miss = missingEssentialInfo(parsedNow || {}, leadRole);
-      if (miss.length) {
-        if (!/^\s*[০-৯0-9]+[.।)]/m.test(reply)) await send(env, psid, numberedMissingMsg(miss));
+    const contactVerified = env.STATE ? !!(await env.STATE.get('contactverified:'+psid+':'+normMobile(m[0]))) : false;
+    const verified = verifiedAt && (leadRole!=='customer' || contactVerified || Date.now()-verifiedAt < 7*24*60*60*1000);
+    if (!otpRequiredFor(env, psid) && !verified) {
+      const miss = missingEssentialInfo(parsedNow || {}, leadRole)
+        .filter(x => !(leadRole === 'customer' && x === 'কোন সেবা নিবেন'));
+      if (miss.length && !verifiedRow) {
+        await sendMissingOnce(env, psid, miss, reply, false);
         return;
       }
     }
-    if (otpEnabled(env) && !verified) {
+    if (otpRequiredFor(env, psid) && !verified) {
       await startOtpVerification(env, psid, m[0], lead, parsedNow);
       return;
     }
     lead.verified = !!verified;
-    lead.otp_bypass = !otpEnabled(env) && !verified;
+    lead.otp_bypass = !otpRequiredFor(env, psid) && !verified;
     let leadResult = null;
     try { leadResult = await insertLeadD1(env, lead, parsedNow); } catch (e: any) { await failLog(env,'d1_insert',{psid,error:e.message}); }
     if (leadResult && leadRole === 'provider' && leadResult.status === 'imported' && !leadResult.places_known)
@@ -3484,7 +3750,7 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
     const map: Record<string, string> = { seba_dibo: 'সেবা দেবো', seba_nibo: 'সেবা নেবো' };
     const text = map[String(cb.data || '')];
     if (text && Number(chatId) === Number(fromId)) {
-      telegramRemoveKeyboardNext.add('tg:' + chatId);
+      await setTgKeyboardState(env, 'tg:' + chatId, 'contact');
       await enqueueText(env, 'tg:' + chatId, text, 'tgcb:' + String(cb.id || updateId));
     }
     return;
@@ -3499,32 +3765,43 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
     : (typeof msg.caption === 'string' ? msg.caption : '');
   const text = rawText.trim().slice(0, 8000); // malformed/huge guard
   if (/^\/(start|help)(@\w+)?(\s|$)/.test(text)) {
-    const sent: any = await telegramSend(env, psid, TG_START_TEXT, TG_KEYBOARD);
+    const kbState = env.STATE ? await env.STATE.get('tgkb:' + psid).catch(() => null) : null;
+    const kb = kbState === 'done' || telegramKeyboardDonePsids.has(psid) ? { remove_keyboard: true }
+      : kbState === 'contact' || telegramContactKeyboardPsids.has(psid) ? TG_CONTACT_KEYBOARD : TG_KEYBOARD;
+    const sent: any = await telegramSend(env, psid, TG_START_TEXT, kb);
     if (sent && sent.ok) await appendSession(env, psid, 'assistant', TG_START_TEXT);
     return;
   }
   if (msg.contact) {
-    telegramRemoveKeyboardNext.add(psid);
     // Only the user's OWN shared contact is accepted as their mobile.
-    // It enters the normal text flow; it is NOT claimed OTP-verified.
+    // Own contact-share is verified (Ira 2026-12-29): no OTP needed.
     if (Number(msg.contact.user_id) !== fromId) {
+      await setTgKeyboardState(env, psid, 'contact');
       await telegramSend(env, psid, 'অনুগ্রহ করে নিজের মোবাইল নম্বর পাঠান, অথবা লিখে জানান।');
       return;
     }
     let digits = String(msg.contact.phone_number || '').replace(/\D/g, '');
     if (digits.startsWith('880')) digits = '0' + digits.slice(3);
     if (!/^01[3-9]\d{8}$/.test(digits)) {
+      await setTgKeyboardState(env, psid, 'contact');
       await telegramSend(env, psid, 'অনুগ্রহ করে বাংলাদেশের সচল মোবাইল নম্বরটি লিখে জানান।');
       return;
     }
+    await setTgKeyboardState(env, psid, 'done'); // own contact-share verified
     if (await handleTelegramLinking(env, psid, '', digits)) return;
+    // Own contact-share = verified mobile, no OTP (Ira 2026-12-29).
+    if (env.STATE) {
+      await env.STATE.put('verified:' + psid + ':' + normMobile(digits), String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
+      await env.STATE.put('contactverified:' + psid + ':' + normMobile(digits), String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
+      try { await env.STATE.delete('otp:' + psid); } catch {}
+    }
     await enqueueText(env, psid, 'আমার মোবাইল নম্বর: ' + digits, mid);
     return;
   }
   if (text) {
     if (await handleTelegramLinking(env, psid, text)) return;
     if (/^(সেবা\s*(দেবো|দেব|দিবো|দিব|নেবো|নেব|নিবো|নিব)|seba\s*(dibo|debo|nibo|nebo))[\s।.!]*$/i.test(text))
-      telegramRemoveKeyboardNext.add(psid);
+      await setTgKeyboardState(env, psid, 'contact');
     await enqueueText(env, psid, text, mid); return;
   }
   const kind = msg.photo ? 'photo' : msg.voice ? 'voice' : msg.audio ? 'audio'
@@ -3656,6 +3933,9 @@ async function saveChannelLink(env: Env, psid: string, cand: Row, mobile: string
     await env.DB.prepare('INSERT INTO channel_links(psid,provider_id,customer_id,mobile,status,method,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)')
       .bind(psid, cand.role === 'provider' ? cand.id : null, cand.role === 'customer' ? cand.id : null, mobile, status, method, now, now).run();
   }
+  await setTgKeyboardState(env, psid, status === 'linked' ? 'done' : 'contact');
+  emitRealtime({ type: status === 'pending_manual' ? 'pending_link' : 'link_update',
+    psid, channel: 'telegram', mobile_masked: maskMobile(mobile), status, method, at: now });
 }
 // Returns true when the message was consumed by the linking flow.
 async function handleTelegramLinking(env: Env, psid: string, text: string, contactMobile?: string): Promise<boolean> {
@@ -3822,7 +4102,7 @@ main{display:flex;height:calc(100vh - 57px)}#list{width:340px;max-width:45vw;ove
 #status{padding:8px 16px;font-size:14px}@media(max-width:700px){#list{width:42vw}.msg{max-width:92%}}</style></head>
 <body><header><h1>কাছের সেবা — Bot Inbox</h1>
 <input id="token" type="password" placeholder="Admin token" autocomplete="off">
-<button id="load">Load</button><button id="refresh">Refresh</button></header>
+<span id="wsdot" title="Realtime connection" style="width:12px;height:12px;border-radius:50%;background:#fca5a5;display:inline-block"></span><button id="load">Load</button><button id="refresh">Refresh</button></header>
 <div id="status"></div><main><div id="list"></div>
 <section id="chat"><div id="msgs">Token দিয়ে Load চাপুন।</div>
 <div id="replybar"><textarea id="reply" maxlength="4000" placeholder="Manual reply লিখুন..."></textarea>
@@ -3842,24 +4122,41 @@ $('list').innerHTML=h||'No conversations';
 document.querySelectorAll('.conv[data-psid]').forEach(el=>el.onclick=()=>open(el.dataset.psid));
 document.querySelectorAll('[data-approve]').forEach(el=>el.onclick=async()=>{await api('/admin/link-approve',{method:'POST',body:JSON.stringify({psid:el.dataset.approve})});load()});
 }catch(e){$('status').textContent='Error: '+e.message}}
-async function open(psid){cur=psid;try{const j=await api('/admin/conversation?psid='+encodeURIComponent(psid));
+async function open(psid,skipLoad){cur=psid;try{const j=await api('/admin/conversation?psid='+encodeURIComponent(psid));
 const r=j.registration;let h='<div class="meta">'+esc(psid)+' · '+esc(j.channel)+(r?' · '+esc(r.name)+' ('+esc(r.role)+') '+(r.mobile_masked?esc(r.mobile_masked):'')+' '+esc(r.district||'')+' '+esc(r.service||''):'')+(j.backfilled?' · পুরোনো history (approximate, no timestamp)':'')+'</div>';
 for(const m of j.messages)h+='<div class="msg '+esc(m.role)+'">'+esc(m.text)+'<div class="meta">'+esc(m.role)+(m.at?' · '+esc(m.at):' · approximate')+'</div></div>';
-$('msgs').innerHTML=h;$('msgs').scrollTop=$('msgs').scrollHeight;load()}catch(e){$('status').textContent='Error: '+e.message}}
-$('load').onclick=load;$('refresh').onclick=()=>{load();if(cur)open(cur)};
+$('msgs').innerHTML=h;$('msgs').scrollTop=$('msgs').scrollHeight;if(!skipLoad)load()}catch(e){$('status').textContent='Error: '+e.message}}
+$('load').onclick=()=>{const t=$('token').value.trim();if(t)sessionStorage.setItem('inbox_token',t);load();connectWs()};$('refresh').onclick=()=>{load();if(cur)open(cur)};
 $('send').onclick=async()=>{if(!cur)return alert('আগে conversation বেছে নিন');
 const text=$('reply').value.trim();if(!text)return;
 try{const j=await api('/admin/reply',{method:'POST',body:JSON.stringify({psid:cur,text})});
 $('reply').value='';$('status').textContent='Sent via '+j.via;open(cur)}
 catch(e){$('status').textContent='Send failed: '+e.message}};
-if(tok())load();
+
+// Realtime (Ira 2026-12-29): WebSocket /admin/ws, token sent as first
+// message (never in URL), auto-reconnect with backoff, polling fallback.
+let ws=null,wsBackoff=1000,wsTimer=null,loadTimer=null;
+function wsDot(ok){$('wsdot').style.background=ok?'#4ade80':'#fca5a5'}
+function scheduleLoad(openCur){clearTimeout(loadTimer);loadTimer=setTimeout(()=>{load();if(openCur&&cur)open(cur,true)},300)}
+function connectWs(){if(!tok()||(ws&&(ws.readyState===0||ws.readyState===1)))return;
+try{ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/admin/ws')}catch(e){return}
+ws.onopen=()=>{ws.send(JSON.stringify({type:'auth',token:tok()}))};
+ws.onmessage=e=>{let j;try{j=JSON.parse(e.data)}catch(_){return}
+if(j.type==='auth_ok'){wsBackoff=1000;wsDot(true);return}
+if(j.type==='message')scheduleLoad(j.psid===cur);
+else if(j.type==='pending_link'||j.type==='link_update')scheduleLoad(false)};
+ws.onclose=()=>{wsDot(false);ws=null;clearTimeout(wsTimer);
+wsTimer=setTimeout(connectWs,wsBackoff);wsBackoff=Math.min(wsBackoff*2,30000)};
+ws.onerror=()=>{try{ws.close()}catch(_){}}}
+setInterval(()=>{if(tok()&&(!ws||ws.readyState!==1))scheduleLoad(!!cur)},15000);
+if(tok()){load();connectWs()}
 </script></body></html>`;
 export default {
   async scheduled(event: unknown, env: Env, ctx: ExecutionContextLike) { return ctx.waitUntil((async()=>{ await ensureFeatures(env); await cleanupRetention(env); await processAiRetries(env); await gotJobFollowUp(env); await escalateStale(env); await callFollowUp(env); await drainQueue(env); })()); },
   async fetch(req: Request, env: Env, ctx: ExecutionContextLike) {
     const url = new URL(req.url);
     if (url.pathname === '/health') { await loadFbRestriction(env);
-      return Response.json({ ok: true, service: 'kacher-seba-messenger', otp_enabled: otpEnabled(env), telegram_configured: telegramConfigured(env), dl_configured: !!env.DL_API_KEY, tavily_configured: !!env.TAVILY_API_KEY, exa_configured: !!env.EXA_API_KEY,
+      return Response.json({ ok: true, service: 'kacher-seba-messenger', otp_enabled: otpEnabled(env), telegram_otp_required: true, telegram_configured: telegramConfigured(env), dl_configured: !!env.DL_API_KEY, tavily_configured: !!env.TAVILY_API_KEY, exa_configured: !!env.EXA_API_KEY,
         fb_restriction: fbRestrictionState() }); }
     if (url.pathname === '/admin/inbox' && req.method === 'GET') {
       return new Response(INBOX_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8',
@@ -3898,6 +4195,8 @@ export default {
       const r = await env.DB.prepare("UPDATE channel_links SET status='linked',method='manual_approval',updated_at=? WHERE psid=? AND status='pending_manual'")
         .bind(new Date().toISOString(), psid).run();
       if (!r.meta?.changes) return Response.json({ ok: false, error: 'no pending link request' }, { status: 404 });
+      emitRealtime({ type: 'link_update', psid, channel: 'telegram', status: 'linked',
+        method: 'manual_approval', at: new Date().toISOString() });
       await send(env, psid, 'ধন্যবাদ, আপনার আগের রেজিস্ট্রেশনের সঙ্গে এই Telegram অ্যাকাউন্ট যুক্ত করা হয়েছে। এখন থেকে এখানেই আপডেট পাবেন।').catch(() => null);
       return Response.json({ ok: true });
     }
@@ -4021,7 +4320,7 @@ export default {
       const one = async (sql: string) => { const r = await env.DB.prepare(sql).first(); return r ? Object.values(r)[0] : 0; };
       const cells = await env.DB.prepare('SELECT category_id,district,provider_count,filled FROM category_district_counts ORDER BY provider_count DESC').all();
       await loadFbRestriction(env);
-      return Response.json({ ok: true, otp_enabled: otpEnabled(env), fb_restriction: fbRestrictionState(),
+      return Response.json({ ok: true, otp_enabled: otpEnabled(env), telegram_otp_required: true, fb_restriction: fbRestrictionState(),
         providers: await one('SELECT COUNT(*) FROM providers'),
         providers_otp_bypass: await one('SELECT COUNT(*) FROM providers WHERE COALESCE(otp_bypass,0)=1'),
         customers: await one('SELECT COUNT(*) FROM customers'),

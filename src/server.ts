@@ -9,10 +9,12 @@
 //  - scheduled handler -> setInterval every 5 minutes
 // Tests inject a pool via createApp({ pool }) and never import 'pg'.
 import http from 'node:http';
+import crypto from 'node:crypto';
+import type net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import worker, { type Env, type Db, type StateStore } from './worker.js';
+import worker, { onRealtimeEvent, type Env, type Db, type StateStore, type RealtimeEvent } from './worker.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -251,6 +253,119 @@ export function makeState(pool: PoolLike): StateStore {
   };
 }
 
+
+// ===== Realtime admin inbox WebSocket (Ira 2026-12-29) =====
+// Minimal RFC6455 server, no new npm deps (node_modules size matters).
+// Auth: SYNC_TOKEN as FIRST message {type:'auth',token} within 5s, never
+// in URL (logs). Same-host Origin check. Server->client events only;
+// client messages ignored except auth/ping. Caps: 20 clients, 16KB frame.
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const WS_MAX_CLIENTS = 20, WS_MAX_FRAME = 16384;
+function wsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  const head = len < 126 ? Buffer.from([0x80 | opcode, len])
+    : len < 65536 ? Buffer.concat([Buffer.from([0x80 | opcode, 126]), (() => { const b = Buffer.alloc(2); b.writeUInt16BE(len); return b; })()])
+    : Buffer.concat([Buffer.from([0x80 | opcode, 127]), (() => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(len)); return b; })()]);
+  return Buffer.concat([head, payload]);
+}
+interface WsClient { socket: net.Socket; authed: boolean; lastSeen: number; buf: Buffer; authTimer: NodeJS.Timeout }
+function attachRealtimeWs(server: http.Server, env: Env) {
+  const clients = new Set<WsClient>();
+  const sendJson = (c: WsClient, obj: unknown) => {
+    if (c.socket.destroyed) return;
+    if (c.socket.writableLength > 1024 * 1024) { c.socket.destroy(); return; }
+    try { c.socket.write(wsFrame(1, Buffer.from(JSON.stringify(obj)))); } catch { c.socket.destroy(); }
+  };
+  const closeClient = (c: WsClient, code = 1000) => {
+    clearTimeout(c.authTimer); clients.delete(c);
+    try { const b = Buffer.alloc(2); b.writeUInt16BE(code); c.socket.write(wsFrame(8, b)); c.socket.end(); }
+    catch { c.socket.destroy(); }
+  };
+  const unsubscribe = onRealtimeEvent((ev: RealtimeEvent) => {
+    for (const c of clients) if (c.authed) sendJson(c, ev);
+  });
+  const heartbeat = setInterval(() => {
+    const now = Date.now();
+    for (const c of [...clients]) {
+      if (now - c.lastSeen > 70000) { closeClient(c, 1001); continue; }
+      try { c.socket.write(wsFrame(9, Buffer.from('hb'))); } catch { closeClient(c, 1011); }
+    }
+  }, 30000);
+  heartbeat.unref();
+  server.on('upgrade', (req, socket: net.Socket, head) => {
+    const reject = (status: number) => { try { socket.write(`HTTP/1.1 ${status} Error\r\nConnection: close\r\n\r\n`); socket.destroy(); } catch {} };
+    let pathname = ''; try { pathname = new URL(String(req.url || ''), 'http://x').pathname; } catch {}
+    if (pathname !== '/admin/ws') return reject(404);
+    if (clients.size >= WS_MAX_CLIENTS) return reject(503);
+    const key = String(req.headers['sec-websocket-key'] || '');
+    if (!key || String(req.headers['sec-websocket-version'] || '') !== '13') return reject(400);
+    const origin = String(req.headers.origin || '');
+    if (origin) {
+      let originHost = ''; try { originHost = new URL(origin).host; } catch { return reject(403); }
+      if (originHost !== String(req.headers.host || '')) return reject(403);
+    }
+    const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.setNoDelay(true);
+    const client: WsClient = { socket, authed: false, lastSeen: Date.now(), buf: Buffer.alloc(0),
+      authTimer: setTimeout(() => { if (!client.authed) closeClient(client, 1008); }, 5000) };
+    client.authTimer.unref();
+    clients.add(client);
+    const onData = (chunk: Buffer) => {
+      client.lastSeen = Date.now();
+      client.buf = Buffer.concat([client.buf, chunk]);
+      for (;;) {
+        const buf = client.buf;
+        if (buf.length < 2) return;
+        const fin = (buf[0] & 0x80) !== 0, opcode = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f, off = 2;
+        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+        else if (len === 127) {
+          if (buf.length < 10) return;
+          const big = buf.readBigUInt64BE(2);
+          if (big > BigInt(WS_MAX_FRAME)) return closeClient(client, 1009);
+          len = Number(big); off = 10;
+        }
+        if (len > WS_MAX_FRAME) return closeClient(client, 1009);
+        if (!masked) return closeClient(client, 1002); // RFC6455: client frames masked
+        if (!fin || opcode === 0) return closeClient(client, 1003); // no fragmentation
+        if (buf.length < off + 4 + len) return;
+        const mask = buf.subarray(off, off + 4);
+        const payload = Buffer.from(buf.subarray(off + 4, off + 4 + len));
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+        client.buf = buf.subarray(off + 4 + len);
+        if (opcode === 8) return closeClient(client, 1000);
+        if (opcode === 9) { try { socket.write(wsFrame(10, payload)); } catch {} continue; }
+        if (opcode === 10) continue;
+        if (opcode !== 1) return closeClient(client, 1003);
+        let msg: any; try { msg = JSON.parse(payload.toString('utf8')); } catch { return closeClient(client, 1003); }
+        if (!client.authed) {
+          const token = String(msg?.token || '');
+          const expected = String(env.SYNC_TOKEN || '');
+          const ok = msg?.type === 'auth' && !!expected && token.length === expected.length &&
+            crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected));
+          if (!ok) return closeClient(client, 1008);
+          client.authed = true; clearTimeout(client.authTimer);
+          sendJson(client, { type: 'auth_ok' });
+        } else if (msg?.type === 'ping') sendJson(client, { type: 'pong' });
+        // all other client messages ignored: server->client data only
+      }
+    };
+    socket.on('data', onData);
+    if (head && head.length) onData(head);
+    const cleanup = () => { clearTimeout(client.authTimer); clients.delete(client); };
+    socket.on('close', cleanup); socket.on('error', cleanup);
+    socket.on('end', () => { cleanup(); socket.destroy(); });
+    socket.resume();
+  });
+  server.on('close', () => { clearInterval(heartbeat); unsubscribe();
+    for (const c of [...clients]) closeClient(c, 1001); });
+  return { wsClientCount: () => clients.size,
+    wsAuthedCount: () => [...clients].filter(c => c.authed).length };
+}
+
 export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptions = {}) {
   if (!pool) throw new Error('createApp requires a pg pool');
   await initDb(pool);
@@ -345,7 +460,8 @@ export async function createApp({ pool, env: envOverrides = {} }: CreateAppOptio
     } catch (e: any) { console.log('scheduled fail', e && e.message); }
     finally { scheduledRunning = false; }
   }
-  return { server, env, scheduledOnce };
+  const realtime = attachRealtimeWs(server, env);
+  return { server, env, scheduledOnce, ...realtime };
 }
 
 async function main(): Promise<void> {
