@@ -712,7 +712,11 @@ async function ensureFeatures(env: Env) {
     ['requests', 'place TEXT'], ['requests', 'place_actual TEXT'], ['requests', 'service_type TEXT'],
     ['matches', 'job_provider_yes INTEGER'], ['matches', 'job_customer_yes INTEGER'],
     ['matches', 'job_asked_at TEXT'], ['matches', 'salary_provider TEXT'], ['matches', 'salary_customer TEXT'],
-    ['matches', 'needs_review INTEGER DEFAULT 0'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
+    ['matches', 'needs_review INTEGER DEFAULT 0'], ['matches', 'pay_confirmed_at TEXT'],
+    ['matches', 'pay_asked_at TEXT'], ['matches', 'pay_followed_at TEXT'], ['matches', 'pay_period TEXT'],
+    ['matches', 'salary_provider_declined INTEGER DEFAULT 0'], ['matches', 'salary_customer_declined INTEGER DEFAULT 0'],
+    ['matches', 'completion_provider_at TEXT'], ['matches', 'completion_customer_at TEXT'],
+    ['matches', 'completion_expected_provider TEXT'], ['matches', 'completion_expected_customer TEXT'], ['ai_retry', 'send_attempts INTEGER DEFAULT 0'],
     ['ai_retry', 'turn_key TEXT'], ['providers', 'notifications_enabled INTEGER DEFAULT 1'], ['customers', 'notifications_enabled INTEGER DEFAULT 1'],
     ['providers', 'otp_bypass INTEGER DEFAULT 0'], ['customers', 'otp_bypass INTEGER DEFAULT 0'],
     ['chat_messages', 'deleted_at TEXT'], ['customers', "status TEXT DEFAULT 'active'"],
@@ -1825,7 +1829,7 @@ ASKING FOR INFORMATION: When asking for registration information, use a numbered
 
 CONTACT AND PROMISE RULES: Never give a provider's mobile number to a customer. Never say that a mobile number will not be shared directly; do not mention that rule at all. Until a provider accepts a request, never say a provider is available, found, or আছে. Before acceptance, only say the information has been taken and nearby providers will be informed. If one category in one district has fewer than 50 providers, do not promise that service will be available in that category and district. After a provider accepts, you may tell the customer the provider's name and address. Tell the customer the provider's experience only if the customer asks and it applies, never at the start. Give the customer's mobile number to a provider only after that provider accepts. If a customer asks for a different provider, do not switch providers merely because they asked; switching follows the waiting/escalation rule handled by the system. Inform nearby same-category providers by closeness with the customer's name, address, and service.
 
-JOB, SALARY, AND SERVICE PLACES: A provider is confirmed to have got a job only when both the provider and the customer say yes; then the system marks it, stops sending that provider requests for that job category, and salary is asked from both sides and stored from both. Never invent পারিশ্রমিক (remuneration) or বেতন (salary) amounts; never use the word দাম for service pay. Note where the provider will give service if it is clear from the conversation — customer's home, own shop/workshop, office/institution, site/field, road, event, online; multiple places are allowed, main place first. Do not make service place compulsory before registration is complete; it is asked after registration if not given. Match a request's place to the provider's places, and the customer confirms where the service actually happened.
+JOB, SALARY, AND SERVICE PLACES: A provider is confirmed to have got a job only when both the provider and the customer say yes; then the system marks it, stops sending that provider requests for that job category, and only after 24 hours from both-side confirmation (never before) the system asks BOTH sides together whether the work/job is complete and the salary/fee (provider asked with customer name/service/area/কাজ নম্বর/date, customer with provider name/service/area/কাজ নম্বর/date; provider mobile never to customer); not complete = expected date/reason recorded, follow-up again, request not done; complete from either side = done + payment stored from both separately, either side may decline to share payment (optional, no block). Never invent পারিশ্রমিক (remuneration) or বেতন (salary) amounts; never use the word দাম for service pay. Note where the provider will give service if it is clear from the conversation — customer's home, own shop/workshop, office/institution, site/field, road, event, online; multiple places are allowed, main place first. Do not make service place compulsory before registration is complete; it is asked after registration if not given. Match a request's place to the provider's places, and the customer confirms where the service actually happened.
 
 HOW PROVIDERS GET WORK: If a provider asks how they will get a task or job, answer exactly in this meaning: কাজের অনুরোধ বা আপডেট মোবাইল নাম্বারে মেসেজ পাঠিয়ে বা মেসেঞ্জারে জানানো হয়। Do not say a person will call their mobile.
 
@@ -2363,6 +2367,7 @@ async function handleCallConfirmation(env: Env, psid: string, text: string){
    // spoke: fall through to yes handling below with hold cleared.
    await env.DB.prepare("UPDATE matches SET call_hold_at=NULL, call_hold_reminded_at=NULL WHERE id=?").bind(m.id).run();
    await env.DB.prepare("UPDATE matches SET customer_confirmed_call_at=? WHERE id=?").bind(now,m.id).run();
+   await markPayConfirmed(env,m.id);
    await send(env,psid,'ধন্যবাদ, জানানোর জন্য।');
    if(m.provider_psid) await send(env,m.provider_psid,'কাস্টমার জানিয়েছেন তিনি আপনার কল পেয়েছেন। ধন্যবাদ।');
    if(env.STATE){
@@ -2384,6 +2389,7 @@ async function handleCallConfirmation(env: Env, psid: string, text: string){
  if(!/^(yes|no)\b/.test(ans)) return false;
  if(ans.startsWith('yes')){
    await env.DB.prepare(isProvider?"UPDATE matches SET provider_called_at=? WHERE id=?":"UPDATE matches SET customer_confirmed_call_at=?, call_hold_at=NULL WHERE id=?").bind(now,m.id).run();
+   if(isProvider ? !!m.customer_confirmed_call_at : !!m.provider_called_at) await markPayConfirmed(env,m.id);
    await send(env,psid,'ধন্যবাদ, জানানোর জন্য।');
    const other=isProvider?m.customer_psid:m.provider_psid;
    if(other) await send(env,other,isProvider?'প্রোভাইডার জানিয়েছেন তিনি আপনাকে কল করেছেন। আপনি কি কলটি পেয়েছেন? জানাবেন।':'কাস্টমার জানিয়েছেন তিনি আপনার কল পেয়েছেন। ধন্যবাদ।');
@@ -2595,13 +2601,11 @@ async function handleGotJobReply(env: Env, psid: string, text: string) {
     await env.DB.prepare(`UPDATE provider_categories SET employment_status='got_job',got_job_at=?,employer_customer_id=?
       WHERE provider_id=? AND category_id=?`).bind(now, m.customer_id, m.provider_id, m.category_id).run();
     await env.DB.prepare("UPDATE requests SET status='filled',updated_at=? WHERE id=?").bind(now, m.request_id).run();
-    // Ask salary from BOTH sides (all categories); stored separately.
-    if (env.STATE) {
-      if (m.provider_psid) await env.STATE.put('salaryask:' + m.provider_psid, JSON.stringify({ match_id: m.id, side: 'provider' }), { expirationTtl: 60 * 60 * 24 * 30 });
-      if (m.customer_psid) await env.STATE.put('salaryask:' + m.customer_psid, JSON.stringify({ match_id: m.id, side: 'customer' }), { expirationTtl: 60 * 60 * 24 * 30 });
-    }
-    if (m.provider_psid) await sendSmart(env, m.provider_psid, 'অভিনন্দন, চাকরিটা নিশ্চিত হয়েছে। মাসিক বেতন কত টাকা ঠিক হয়েছে, সংখ্যায় জানাবেন।');
-    if (m.customer_psid) await sendSmart(env, m.customer_psid, 'ধন্যবাদ, চাকরিটা নিশ্চিত হয়েছে। মাসিক বেতন কত টাকা ঠিক হয়েছে, সংখ্যায় জানাবেন।');
+    // Salary ask: only after 24h from both-side confirmation (Ira
+    // 2026-12-29: কিন্তু ২৪ ঘণ্টার আগে নয়), via payFollowUp schedule.
+    await markPayConfirmed(env, m.id, 'monthly');
+    if (m.provider_psid) await sendSmart(env, m.provider_psid, 'অভিনন্দন, চাকরিটা নিশ্চিত হয়েছে। ধন্যবাদ।');
+    if (m.customer_psid) await sendSmart(env, m.customer_psid, 'ধন্যবাদ, চাকরিটা নিশ্চিত হয়েছে।');
   } else if (provYes === false || custYes === false) {
     // Not got the job: provider keeps seeking; reopen matching for customer.
     const now = new Date().toISOString();
@@ -2611,6 +2615,141 @@ async function handleGotJobReply(env: Env, psid: string, text: string) {
     await notifyProvidersForRequest(env, m.request_id, 1);
   }
   return true;
+}
+
+// ---- Completion + salary/fee both sides (Ira 2026-12-29) ----
+// When accepted is confirmed from BOTH sides (call confirmed both,
+// or got-job both yes), at 24h ask BOTH sides completion + amount
+// together, with other-party info (name/service/area/কাজ নম্বর/date;
+// provider mobile NEVER to customer). Not complete: expected
+// date/reason recorded, request not done, ask open, 72h follow-up.
+// Complete from either side: request done + payment recorded.
+// monthly বেতন for a job, one-time পারিশ্রমিক otherwise (never দাম).
+// Ask ONLY after 24 hours from both-side confirmation, never before
+// (Ira: কিন্তু ২৪ ঘণ্টার আগে নয়). Deterministic ask once, one
+// follow-up on the existing follow-up schedule (72h bucket), no
+// repeat nagging. Either side may decline (ঐচ্ছিক, no block) or
+// defer (এখনো ঠিক হয়নি). Mismatch >10% flags needs_review.
+const PAY_ASK_AFTER_MS = 24 * 3600000;
+const PAY_FOLLOWUP_AFTER_MS = 72 * 3600000;
+const PAY_ASK_VARIANTS: Record<string, string[]> = {
+  monthly_provider: [
+    'চাকরিটি কি হয়েছে? হয়ে থাকলে মাসিক বেতন কত টাকা ঠিক হয়েছে, সংখ্যায় জানাবেন। না হয়ে থাকলে কবে হবে জানাবেন। বেতন জানানো ঐচ্ছিক, বলতে না চাইলে লিখুন: বলতে চাই না।',
+    'আপনার চাকরিটা কি শুরু হয়েছে? হয়ে থাকলে মাসিক বেতনের পরিমাণটা জানাবেন। এখনো না হলে কবে হবে লিখে জানাবেন। ঐচ্ছিক, না বলতে চাইলে লিখুন: বলতে চাই না।',
+    'চাকরি হয়েছে কিনা জানাবেন। হয়ে থাকলে বেতন কত ঠিক হয়েছে জানালে রেকর্ডে থাকবে, না হয়ে থাকলে সম্ভাব্য তারিখ জানাবেন। বলতে না চাইলে লিখুন: বলতে চাই না, কোনো সমস্যা নেই।',
+  ],
+  monthly_customer: [
+    'প্রোভাইডারের চাকরিটি কি হয়েছে? হয়ে থাকলে মাসিক বেতন কত টাকা ঠিক হয়েছে, সংখ্যায় জানাবেন। না হয়ে থাকলে কবে হবে জানাবেন। বেতন জানানো ঐচ্ছিক, বলতে না চাইলে লিখুন: বলতে চাই না।',
+    'চাকরিটা কি শুরু হয়েছে? হয়ে থাকলে মাসিক বেতনের পরিমাণটা জানাবেন। এখনো না হলে কবে হবে লিখে জানাবেন। ঐচ্ছিক, না বলতে চাইলে লিখুন: বলতে চাই না।',
+    'প্রোভাইডার চাকরি পেয়েছেন কিনা জানাবেন। হয়ে থাকলে বেতন কত ঠিক হয়েছে জানালে রেকর্ডে থাকবে, না হয়ে থাকলে সম্ভাব্য তারিখ জানাবেন। বলতে না চাইলে লিখুন: বলতে চাই না, কোনো সমস্যা নেই।',
+  ],
+  one_time_provider: [
+    'কাজটি কি সম্পূর্ণ হয়েছে? হয়ে থাকলে পারিশ্রমিক কত টাকা পেয়েছেন, সংখ্যায় জানাবেন। না হয়ে থাকলে কবে হবে জানাবেন। পারিশ্রমিক জানানো ঐচ্ছিক, বলতে না চাইলে লিখুন: বলতে চাই না।',
+    'কাজটা কি শেষ হয়েছে? হয়ে থাকলে কত টাকা পারিশ্রমিক পেয়েছেন জানাবেন। এখনো না হলে কবে শেষ হবে লিখে জানাবেন। ঐচ্ছিক, না বলতে চাইলে লিখুন: বলতে চাই না।',
+    'সেবার কাজ সম্পূর্ণ হয়েছে কিনা জানাবেন। হয়ে থাকলে পারিশ্রমিকের পরিমাণটা জানালে রেকর্ডে থাকবে, না হয়ে থাকলে সম্ভাব্য তারিখ জানাবেন। বলতে না চাইলে লিখুন: বলতে চাই না, কোনো সমস্যা নেই।',
+  ],
+  one_time_customer: [
+    'কাজটি কি সম্পূর্ণ হয়েছে? হয়ে থাকলে পারিশ্রমিক কত টাকা দিয়েছেন, সংখ্যায় জানাবেন। না হয়ে থাকলে কবে হবে জানাবেন। পারিশ্রমিক জানানো ঐচ্ছিক, বলতে না চাইলে লিখুন: বলতে চাই না।',
+    'কাজটা কি শেষ হয়েছে? হয়ে থাকলে কত টাকা পারিশ্রমিক দিয়েছেন জানাবেন। এখনো না হলে কবে শেষ হবে লিখে জানাবেন। ঐচ্ছিক, না বলতে চাইলে লিখুন: বলতে চাই না।',
+    'সেবার কাজ সম্পূর্ণ হয়েছে কিনা জানাবেন। হয়ে থাকলে পারিশ্রমিকের পরিমাণটা জানালে রেকর্ডে থাকবে, না হয়ে থাকলে সম্ভাব্য তারিখ জানাবেন। বলতে না চাইলে লিখুন: বলতে চাই না, কোনো সমস্যা নেই।',
+  ],
+};
+function bnNum(v: any) { return String(v).replace(/[0-9]/g, (d: string) => '০১২৩৪৫৬৭৮৯'[Number(d)]); }
+function payAskContext(m: any, side: string) {
+  const area = [m.customer_area, m.customer_upazila, m.customer_district].filter(Boolean).join(', ');
+  const date = m.request_created_at ? bnNum(new Date(m.request_created_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' })) : '';
+  const who = side === 'provider'
+    ? 'কাস্টমার: ' + (m.customer_name || 'কাস্টমার')
+    : 'সেবাদাতা: ' + (m.provider_name || 'প্রোভাইডার');
+  return 'কাজ নম্বর ' + bnNum(m.request_id || m.id) + ' — ' + who
+    + (m.service_name ? ', সেবা: ' + m.service_name : '')
+    + (area ? ', এলাকা: ' + area : '')
+    + (date ? ', তারিখ: ' + date : '') + '। ';
+}
+function payAskMsg(matchId: number, period: string, followup = false, side = 'provider', m: any = null) {
+  const key = (period === 'monthly' ? 'monthly' : 'one_time') + '_' + (side === 'customer' ? 'customer' : 'provider');
+  const list = PAY_ASK_VARIANTS[key];
+  const base = list[Math.abs(Number(matchId) || 0) % list.length];
+  const ctx = m ? payAskContext(m, side) : '';
+  return (followup ? 'মনে করিয়ে দিচ্ছি: ' : '') + ctx + base;
+}
+const PAY_MATCH_SELECT = `mt.id,mt.request_id,mt.pay_confirmed_at,mt.pay_asked_at,mt.pay_followed_at,mt.pay_period,
+      mt.salary_provider,mt.salary_customer,mt.salary_provider_declined,mt.salary_customer_declined,
+      mt.completion_provider_at,mt.completion_customer_at,
+      p.psid AS provider_psid,p.name AS provider_name,c.psid AS customer_psid,c.name AS customer_name,
+      c.area AS customer_area,c.upazila AS customer_upazila,c.district AS customer_district,
+      cat.name_bn AS service_name,r.created_at AS request_created_at`;
+const PAY_MATCH_JOINS = `FROM matches mt JOIN providers p ON p.id=mt.provider_id
+    JOIN requests r ON r.id=mt.request_id JOIN customers c ON c.id=r.customer_id
+    LEFT JOIN categories cat ON cat.id=r.category_id`;
+async function markPayConfirmed(env: Env, matchId: number, period?: string) {
+  if (!env.DB) return false;
+  await ensureFeatures(env); await ensureMatches(env);
+  let per = period || null;
+  if (!per) {
+    const m = await env.DB.prepare(`SELECT mt.provider_id,r.category_id,r.service_type AS req_service_type
+      FROM matches mt JOIN requests r ON r.id=mt.request_id WHERE mt.id=?`).bind(matchId).first();
+    if (!m) return false;
+    per = (await isJobMatch(env, m)) ? 'monthly' : 'one_time';
+  }
+  await env.DB.prepare('UPDATE matches SET pay_confirmed_at=COALESCE(pay_confirmed_at,?), pay_period=COALESCE(pay_period,?) WHERE id=?')
+    .bind(new Date().toISOString(), per, matchId).run();
+  return true;
+}
+async function askPayBothSides(env: Env, matchId: number, nowMs = Date.now()) {
+  if (!env.DB) return false;
+  await ensureFeatures(env); await ensureMatches(env);
+  const m = await env.DB.prepare(`SELECT ${PAY_MATCH_SELECT} ${PAY_MATCH_JOINS} WHERE mt.id=?`).bind(matchId).first();
+  if (!m || !m.pay_confirmed_at || m.pay_asked_at) return false;
+  if (nowMs - new Date(m.pay_confirmed_at).getTime() < PAY_ASK_AFTER_MS) return false; // never before 24h
+  const upd = await env.DB.prepare('UPDATE matches SET pay_asked_at=? WHERE id=? AND pay_asked_at IS NULL')
+    .bind(new Date(nowMs).toISOString(), matchId).run();
+  if (!upd.meta || upd.meta.changes === 0) return false;
+  const period = m.pay_period || 'one_time';
+  const sides: Array<[string, string | null, any, any]> = [
+    ['provider', m.provider_psid, m.salary_provider, m.salary_provider_declined],
+    ['customer', m.customer_psid, m.salary_customer, m.salary_customer_declined],
+  ];
+  for (const [side, psid, amount, declined] of sides) {
+    if (!psid || amount || Number(declined || 0) === 1) continue;
+    if (env.STATE) await env.STATE.put('salaryask:' + psid, JSON.stringify({ match_id: m.id, side, period }), { expirationTtl: 60 * 60 * 24 * 30 });
+    await sendSmart(env, psid, payAskMsg(m.id, period, false, side, m));
+  }
+  return true;
+}
+async function payFollowUp(env: Env, nowMs = Date.now()) {
+  if (!env.DB) return 0;
+  await ensureFeatures(env); await ensureMatches(env);
+  const rows = (await env.DB.prepare(`SELECT ${PAY_MATCH_SELECT} ${PAY_MATCH_JOINS} WHERE mt.pay_confirmed_at IS NOT NULL AND r.status IN ('accepted','filled','done')`).all()).results || [];
+  let n = 0;
+  for (const m of rows) {
+    const age = nowMs - new Date(m.pay_confirmed_at).getTime();
+    if (!m.pay_asked_at) {
+      if (age >= PAY_ASK_AFTER_MS && await askPayBothSides(env, m.id, nowMs)) n++;
+      continue;
+    }
+    // One follow-up only (72h bucket of existing schedule), missing
+    // sides that have not declined; never repeat nagging.
+    if (m.pay_followed_at || age < PAY_FOLLOWUP_AFTER_MS) continue;
+    const period = m.pay_period || 'one_time';
+    const sides: Array<[string, string | null, any, any, any]> = [
+      ['provider', m.provider_psid, m.salary_provider, m.salary_provider_declined, m.completion_provider_at],
+      ['customer', m.customer_psid, m.salary_customer, m.salary_customer_declined, m.completion_customer_at],
+    ];
+    // Missing = payment not recorded/declined OR completion not yet
+    // confirmed (not-complete reply keeps the ask open for 72h).
+    const missing = sides.filter(([, psid, amount, declined, doneAt]) =>
+      psid && Number(declined || 0) !== 1 && (!amount || !doneAt));
+    const upd = await env.DB.prepare('UPDATE matches SET pay_followed_at=? WHERE id=? AND pay_followed_at IS NULL')
+      .bind(new Date(nowMs).toISOString(), m.id).run();
+    if (!upd.meta || upd.meta.changes === 0) continue;
+    for (const [side, psid] of missing) {
+      if (env.STATE) await env.STATE.put('salaryask:' + psid, JSON.stringify({ match_id: m.id, side, period }), { expirationTtl: 60 * 60 * 24 * 30 });
+      await sendSmart(env, psid as string, payAskMsg(m.id, period, true, side, m));
+    }
+    if (missing.length) n++;
+  }
+  return n;
 }
 function parseSalary(text: string): number | null {
   const t = bnDigits(text).replace(/,/g, '');
@@ -2625,27 +2764,84 @@ async function handleSalaryReply(env: Env, psid: string, text: string) {
   if (!env.STATE || !env.DB) return false;
   let q = null; try { q = JSON.parse(await env.STATE.get('salaryask:' + psid) || 'null'); } catch {}
   if (!q) return false;
-  const salary = parseSalary(text); if (!salary) return false;
+  const t = String(text || '').trim();
+  // Place-answer digit (1-7) is not an amount.
+  if (/^[১-৭1-7]$/.test(t) && await env.STATE.get('placeactual:' + psid)) return false;
   await ensureFeatures(env);
-  const col = q.side === 'provider' ? 'salary_provider' : 'salary_customer';
-  await env.DB.prepare(`UPDATE matches SET ${col}=? WHERE id=?`).bind(String(salary), q.match_id).run();
-  const m = await env.DB.prepare(`SELECT mt.salary_provider,mt.salary_customer,mt.provider_id,r.category_id FROM matches mt
+  const side = q.side === 'customer' ? 'customer' : 'provider';
+  const col = side === 'provider' ? 'salary_provider' : 'salary_customer';
+  const doneCol = side === 'provider' ? 'completion_provider_at' : 'completion_customer_at';
+  const expCol = side === 'provider' ? 'completion_expected_provider' : 'completion_expected_customer';
+  const word = q.period === 'monthly' ? 'বেতন' : 'পারিশ্রমিক';
+  const salaryRaw = parseSalary(t);
+  const salary = salaryRaw && salaryRaw >= 50 ? salaryRaw : null;
+  const payNotFixed = /(পারিশ্রমিক|বেতন|টাকা)[^।]*(ঠিক হয়নি|ঠিক হয়নি|ঠিক করা হয়নি)/.test(t);
+  // Not complete: কাজ/চাকরি হয়নি, শেষ হয়নি, বাকি, expected date/reason.
+  // Payment-not-fixed alone is NOT work-not-complete.
+  const notComplete = !payNotFixed && /(সম্পূর্ণ হয়নি|সম্পূর্ণ হয়নি|শেষ হয়নি|শেষ হয়নি|কাজ হয়নি|কাজ হয়নি|চাকরি হয়নি|চাকরি হয়নি|এখনো হয়নি|এখনো হয়নি|হয়নি এখনো|বাকি আছে|শুরু হয়নি|শুরু হয়নি)/.test(t);
+  const completeWord = /(সম্পূর্ণ হয়েছে|সম্পূর্ণ হয়েছে|শেষ হয়েছে|শেষ হয়েছে|কাজ হয়েছে|কাজ হয়েছে|চাকরি হয়েছে|চাকরি হয়েছে|শুরু হয়েছে|শুরু হয়েছে|পেয়েছি|পেয়েছি|^(হ্যাঁ|হ্যা|yes)[।.! ]*$)/i.test(t);
+  const markComplete = async () => {
+    const now = new Date().toISOString();
+    await env.DB.prepare(`UPDATE matches SET ${doneCol}=COALESCE(${doneCol},?), ${expCol}=NULL WHERE id=?`).bind(now, q.match_id).run();
+    // Complete from either side => request done.
+    await env.DB.prepare(`UPDATE requests SET status='done',updated_at=? WHERE id=(SELECT request_id FROM matches WHERE id=?) AND status IN ('accepted','filled')`)
+      .bind(now, q.match_id).run();
+  };
+  // Decline to share payment: ঐচ্ছিক, recorded, no block, no more asks.
+  // Plain না answers the completion question (not complete), not decline.
+  if (/বলতে চাই না|জানাতে চাই না|শেয়ার করতে চাই না|বলবো না|বলব না/i.test(t) && !salary) {
+    await env.DB.prepare(`UPDATE matches SET ${col}_declined=1 WHERE id=?`).bind(q.match_id).run();
+    if (completeWord && !notComplete) await markComplete();
+    await env.STATE.delete('salaryask:' + psid);
+    await send(env, psid, 'ঠিক আছে, কোনো সমস্যা নেই। ' + word + ' জানানো ঐচ্ছিক ছিল, ধন্যবাদ।');
+    return true;
+  }
+  // Not complete: record expected date/reason (raw reply), request
+  // NOT done, payment ask stays open, 72h follow-up re-asks.
+  if (notComplete || /^(না|no)[।.! ]*$/i.test(t)) {
+    await env.DB.prepare(`UPDATE matches SET ${expCol}=? WHERE id=?`).bind(t.slice(0, 300), q.match_id).run();
+    await send(env, psid, q.period === 'monthly'
+      ? 'ঠিক আছে, নোট করা হয়েছে। চাকরি হয়ে গেলে বেতনসহ এখানে জানাবেন, ধন্যবাদ।'
+      : 'ঠিক আছে, নোট করা হয়েছে। কাজ সম্পূর্ণ হলে পারিশ্রমিকসহ এখানে জানাবেন, ধন্যবাদ।');
+    return true;
+  }
+  // Defer payment: not fixed yet / will tell later. Ask stays open.
+  if (!salary && (payNotFixed || /পরে জানাবো|পরে জানাব|কাজের পর|এখনো জানি না/i.test(t))) {
+    if (/কাজের পর/.test(t)) await env.DB.prepare(`UPDATE matches SET ${expCol}=? WHERE id=?`).bind(t.slice(0, 300), q.match_id).run();
+    if (completeWord) await markComplete();
+    await send(env, psid, 'ঠিক আছে, ' + word + ' ঠিক হলে তখন জানালেই হবে। ধন্যবাদ।');
+    return true;
+  }
+  // Complete stated, no amount yet: done, payment ask stays open.
+  if (!salary && completeWord) {
+    await markComplete();
+    await send(env, psid, 'ধন্যবাদ, সম্পূর্ণ হয়েছে নোট করা হয়েছে। ' + word + ' কত ' + (side === 'provider' ? 'পেয়েছেন' : 'দিয়েছেন') + ' জানালে রেকর্ডে থাকবে; বলতে না চাইলে লিখুন: বলতে চাই না।');
+    return true;
+  }
+  if (!salary) return false;
+  // Amount stated implies complete on this side.
+  await markComplete();
+  await env.DB.prepare(`UPDATE matches SET ${col}=?, ${col}_declined=0 WHERE id=?`).bind(String(salary), q.match_id).run();
+  const m = await env.DB.prepare(`SELECT mt.salary_provider,mt.salary_customer,mt.pay_period,mt.provider_id,r.category_id FROM matches mt
     JOIN requests r ON r.id=mt.request_id WHERE mt.id=?`).bind(q.match_id).first();
   if (m) {
-    await env.DB.prepare(`UPDATE provider_categories SET ${col}=?,salary_period='monthly' WHERE provider_id=? AND category_id=?`)
-      .bind(String(salary), m.provider_id, m.category_id).run();
+    const period = q.period || m.pay_period || 'one_time';
+    if (period === 'monthly') {
+      await env.DB.prepare(`UPDATE provider_categories SET ${col}=?,salary_period='monthly' WHERE provider_id=? AND category_id=?`)
+        .bind(String(salary), m.provider_id, m.category_id).run();
+    }
     if (m.salary_provider && m.salary_customer) {
       const a = Number(m.salary_provider), b = Number(m.salary_customer);
       if (a && b && Math.abs(a - b) / Math.max(a, b) > 0.1) {
         await env.DB.prepare('UPDATE matches SET needs_review=1 WHERE id=?').bind(q.match_id).run();
-        await env.DB.prepare('UPDATE provider_categories SET needs_review=1 WHERE provider_id=? AND category_id=?')
+        if (period === 'monthly') await env.DB.prepare('UPDATE provider_categories SET needs_review=1 WHERE provider_id=? AND category_id=?')
           .bind(m.provider_id, m.category_id).run();
-        await failLog(env, 'salary_mismatch', { psid, extra: { match_id: q.match_id } });
+        await failLog(env, 'salary_mismatch', { psid, extra: { match_id: q.match_id, period } });
       }
     }
   }
   await env.STATE.delete('salaryask:' + psid);
-  await send(env, psid, 'ধন্যবাদ, বেতনের তথ্য নোট করা হয়েছে।');
+  await send(env, psid, 'ধন্যবাদ, সম্পূর্ণ হয়েছে ও ' + word + 'ের তথ্য নোট করা হয়েছে।');
   return true;
 }
 // Customer confirms where the service actually happened -> provider places.
@@ -2963,6 +3159,7 @@ async function processAiRetries(env: Env, nowMs = Date.now()) {
 }
 async function gotJobFollowUp(env: Env) {
   if (!env.DB) return 0;
+  await payFollowUp(env); // salary/fee ask at/after 24h, one 72h follow-up
   await ensureFeatures(env); await ensureMatches(env);
   const rows = (await env.DB.prepare(`SELECT mt.id,mt.mobile_released_at,mt.job_asked_at FROM matches mt
     JOIN requests r ON r.id=mt.request_id JOIN provider_categories pc ON pc.provider_id=mt.provider_id AND pc.category_id=r.category_id
@@ -3224,7 +3421,7 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
   return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
-export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, numberHoldAsk, numberOkRetryMsg, callMissedRetryMsg, startNumberChangeOtp, applyNumberChange, handleNumberChangeRequest, handleNumberChangeOtpReply, handleContactNumberChange, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
+export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, numberHoldAsk, numberOkRetryMsg, callMissedRetryMsg, startNumberChangeOtp, applyNumberChange, handleNumberChangeRequest, handleNumberChangeOtpReply, handleContactNumberChange, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, markPayConfirmed, askPayBothSides, payFollowUp, payAskMsg, PAY_ASK_AFTER_MS, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
