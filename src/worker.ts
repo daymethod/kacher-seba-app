@@ -1305,7 +1305,7 @@ async function getMessageHistory(env: Env, psid: string): Promise<Row> {
           note: 'Meta history unavailable (Standard Access/App Review limit or API error); DB history above is authoritative for this app' } };
 }
 const AI_TOOLS = [
-  { type: 'function', function: { name: 'web_search', description: 'Search internet only when current or unknown information is needed. Use to verify unknown Bangladesh address/district/thana/area.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } } },
+  { type: 'function', function: { name: 'web_search', description: 'Search internet when current or unknown information is needed. MANDATORY for every address/place name (registration, service area, destination, job location, address update, complaint, or any এলাকা/গ্রাম/thana/district mention): first verify from your own knowledge, then built-in search if your provider supports it, then this web_search tool if still uncertain or the system address check has not verified it. Never accept, repeat as fact, save, or act on an unverified place.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } } },
   { type: 'function', function: { name: 'get_registration_data', description: 'Fetch this user\'s own registration data from database (provider/customer, categories, places, missing fields). Use when user asks about registration, profile, database record, or what info is saved/missing.', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'get_order_data', description: 'Fetch this user\'s own service orders/requests as customer (service, status, place, accepted provider name/address). Use when user asks about their order/request/job hiring status.', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'get_task_data', description: 'Fetch this provider\'s tasks/matches (informed/accepted/declined, call status, got job, salary). Use when provider asks about tasks, jobs, work updates.', parameters: { type: 'object', properties: {} } } },
@@ -1548,7 +1548,7 @@ function noteProviderFailure(name: string, status: number, error: string) {
 // after this function returns null (i.e. after Phase 2).
 const AI_PHASE1_TIMEOUT_MS = 30000;
 async function callAI(env: Env, messages: ChatMessage[], psid?: string,
-    opts?: { phase1TimeoutMs?: number; onPhase1Start?: () => void | Promise<void>; onPhase2Start?: () => void | Promise<void> }) {
+    opts?: { phase1TimeoutMs?: number; onPhase1Start?: () => void | Promise<void>; onPhase2Start?: () => void | Promise<void>; builtinSearch?: boolean }) {
   const providers = [
     { name: 'SubQ', url: 'https://api.subq.ai/v1/chat/completions', key: env.SUBQ_API_KEY, model: 'subq-savant-latest', headers: {} as Record<string,string>, extra: {} as Record<string, any> },
     // Ira 2026-12-29: DL is first fallback (SubQ -> DL -> Enrai -> Zai).
@@ -1591,6 +1591,13 @@ async function callAI(env: Env, messages: ChatMessage[], psid?: string,
       // Phase 1 cap covers the whole provider attempt; Phase 2 fetches
       // carry no signal at all.
       const tools = aiToolsFor(env, psid);
+      // Built-in search hierarchy (Ira 2026-12-30): only Z.ai documents
+      // a built-in web_search tool in this Chat Completions route.
+      // Enrai explicitly rejects it; SubQ/DL support is not assumed.
+      // Z.ai built-in search may be paid/plan-dependent, so an HTTP
+      // rejection retries this provider once without it and the app
+      // web_search tool remains the guaranteed fallback.
+      let useBuiltinSearch = !!(opts?.builtinSearch && p.name === 'Zai');
       let httpFailed = false;
       try {
         let out = '';
@@ -1599,7 +1606,10 @@ async function callAI(env: Env, messages: ChatMessage[], psid?: string,
             method: 'POST',
             headers: { 'Content-Type': 'application/json',
               Authorization: 'Bearer ' + p.key, ...p.headers },
-            body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra, tools }),
+            body: JSON.stringify({ model: p.model, messages: msgs, ...p.extra,
+              tools: useBuiltinSearch ? [...tools, { type: 'web_search', web_search: {
+                enable: 'True', search_engine: 'search-prime', search_result: 'True',
+                count: '5', search_recency_filter: 'noLimit', content_size: 'high' } }] : tools }),
           };
           if (phase === 1) {
             const remaining = phase1TimeoutMs - (Date.now() - aiStarted);
@@ -1616,6 +1626,13 @@ async function callAI(env: Env, messages: ChatMessage[], psid?: string,
               .map((m: any) => m.role === 'tool'
                 ? { role: 'system', content: 'Function result (live database data for this user): ' + m.content } : m);
             msgs.length = 0; msgs.push(...converted); round = -1; continue;
+          }
+          if (!res.ok && useBuiltinSearch) {
+            // Built-in search unavailable on this key/plan: retry once
+            // without it; do not cooldown the provider for this alone.
+            useBuiltinSearch = false; round = -1;
+            console.log('BUILTIN_SEARCH_FALLBACK ' + JSON.stringify({ provider: p.name, status: res.status }));
+            continue;
           }
           if (!res.ok) {
             const errText = (await res.text().catch(() => '')).slice(0, 500);
@@ -1750,6 +1767,225 @@ async function webSearch(env: Env, rawQ: string): Promise<string> {
   return '';
 }
 
+// ---- Mandatory registration address verification (Ira 2026-12-30) ----
+// Every new/changed district+thana+এলাকা/গ্রাম must verify before OTP or
+// DB import. Dhaka known thana+area names verify from the local list
+// (built 2026-12-30); everything else must be evidenced by real web
+// search (Tavily -> Exa -> DuckDuckGo), token match first, strict AI
+// judge only for spelling variants/ambiguous evidence. No evidence =
+// not complete: user is asked for correct area + union/ward/nearby
+// known place. House/holding/road and actual residence are not proven.
+const DHAKA_THANAS = new Set(('রমনা|শাহবাগ|ধানমন্ডি|নিউমার্কেট|কলাবাগান|হাতিরঝিল|লালবাগ|কোতোয়ালি|কামরাঙ্গীরচর|হাজারীবাগ|চকবাজার|ওয়ারী|মতিঝিল|পল্টন|শাহজাহানপুর|সূত্রাপুর|খিলগাঁও|মুগদা|রামপুরা|বাড্ডা|গুলশান|ভাষানটেক|শ্যামপুর|কদমতলী|ডেমরা|যাত্রাবাড়ী|তেজগাঁও|মোহাম্মদপুর|শেরেবাংলা নগর|আদাবর|তেজগাঁও শিল্পাঞ্চল|মিরপুর|পল্লবী|শাহ আলী|দারুস সালাম|কাফরুল|রূপনগর|উত্তরা পশ্চিম|উত্তরা পূর্ব|উত্তরখান|দক্ষিণখান|তুরাগ|বিমানবন্দর|বনানী|ক্যান্টনমেন্ট|ভাটারা|খিলক্ষেত|সবুজবাগ|বংশাল|গেন্ডারিয়া|সাভার|কেরানীগঞ্জ|ধামরাই|দোহার|নবাবগঞ্জ|উত্তরা').split('|'));
+const DHAKA_AREAS = new Set(('আদাবর|আগারগাঁও|আফতাবনগর|আজিমপুর|আরমানিটোলা|বাড্ডা|বেইলি রোড|বকশীবাজার|বনানী|বনশ্রী|বংশাল|বারিধারা|বসুন্ধরা|বেগমবাজার|ভাটারা|বিজয়নগর|ক্যান্টনমেন্ট|চকবাজার|দক্ষিণখান|ডেমরা|ধানমন্ডি|ধোলাইখাল|দিলকুশা|ইস্কাটন|ফার্মগেট|গাবতলী|গেন্ডারিয়া|গোপীবাগ|গ্রিন রোড|গুলশান|গুলিস্তান|হাতিরঝিল|হাজারীবাগ|ইসলামপুর|যাত্রাবাড়ী|জিগাতলা|কাফরুল|কাকরাইল|কলাবাগান|কল্যাণপুর|কামরাঙ্গীরচর|কাজীপাড়া|খিলগাঁও|খিলক্ষেত|কোতোয়ালি|লালবাগ|লালমাটিয়া|মগবাজার|মালিবাগ|মানিকনগর|মিরপুর|মোহাম্মদপুর|মতিঝিল|মৌচাক|মুগদা|নাখালপাড়া|নারিন্দা|নবাবপুর|নিউমার্কেট|নিকেতন|নীলক্ষেত|পল্লবী|পান্থপথ|পরিবাগ|পল্টন|রামপুরা|রায়েরবাজার|সবুজবাগ|সদরঘাট|শাহবাগ|শাহজাহানপুর|শান্তিনগর|শেওড়াপাড়া|শেরেবাংলা নগর|শ্যামলী|সিদ্ধেশ্বরী|সূত্রাপুর|তেজগাঁও|তেজকুনিপাড়া|টিকাটুলি|উত্তরা|উত্তরখান|ওয়ারী|জুরাইন|সায়েদাবাদ|কেরানীগঞ্জ|সাভার|আশুলিয়া|মিরপুর DOHS|বনানী DOHS|বারিধারা DOHS|সেগুনবাগিচা|মহাখালী|মিরপুর ১০|মিরপুর ১১|হেমায়েতপুর|শ্যামপুর|কদমতলী|ভাষানটেক|রূপনগর|সেনপাড়া পর্বতা|শিয়ালবাড়ী|ইব্রাহিমপুর|কালশী|কাওরান বাজার|রাজারবাগ|বাসাবো|গোরান|মাদারটেক|নন্দীপাড়া|দক্ষিণগাঁও|মানিকদী|বালুরঘাট|মাটিকাটা|কচুক্ষেত|নর্দা|কালাচাঁদপুর|শাহজাদপুর|মেরুল বাড্ডা|মধ্য বাড্ডা|উত্তর বাড্ডা|দক্ষিণ বাড্ডা|আনন্দনগর|সাঁতারকুল|বেরাইদ|হলুদবাড়ি|চালাবন|আজমপুর|দিয়াবাড়ি|কামারপাড়া|রানাভোলা|ফায়দাবাদ|আশকোনা|কাওলা|কুর্মিটোলা|নিকুঞ্জ|জোয়ারসাহারা|মেরাদিয়া|ভূঁইয়াপাড়া|উলন|হাজীপাড়া|মালিবাগ চৌধুরীপাড়া|আরামবাগ|কমলাপুর|মান্ডা|লক্ষ্মীবাজার|তাঁতীবাজার|রেডিও কলোনি|ব্যাংক কলোনি|সাভার বাজার|আনন্দপুর|রাজাশন|গেন্ডা|উলাইল|তালবাগ|ছায়াবীথি|জাহাঙ্গীরনগর|নবীনগর|জিরাবো|বাইপাইল|বেগম বাজার').split('|'));
+function normalizePlace(v: unknown): string {
+  return bnDigits(String(v || '')).normalize('NFC').toLowerCase()
+    .replace(/য়/g, 'য').replace(/ড়/g, 'ড').replace(/ঢ়/g, 'ঢ').replace(/়/g, '')
+    .replace(/(জেলা|থানা|উপজেলা|এলাকা|গ্রাম|মহানগর|সিটি কর্পোরেশন|পৌরসভা|ইউনিয়ন)$/g, '')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+}
+function compactPlace(v: unknown): string { return normalizePlace(v).replace(/\s+/g, ''); }
+function placeEvidenceHas(evidence: string, place: string): boolean {
+  const e = compactPlace(evidence); const p = compactPlace(place);
+  if (!e || !p || p.length < 2) return false;
+  if (e.includes(p)) return true;
+  const words = normalizePlace(place).split(' ').filter(w => w.length >= 3);
+  return words.length > 1 && words.every(w => e.includes(compactPlace(w)));
+}
+function knownDhakaPlace(name: string, set: Set<string>): boolean {
+  const n = normalizePlace(name);
+  if (!n) return false;
+  const nc = n.replace(/\s+/g, '');
+  for (const raw of set) { const k = normalizePlace(raw);
+    if (n === k || nc === k.replace(/\s+/g, '') || n.startsWith(k + ' ') || k.startsWith(n + ' ')) return true; }
+  return false;
+}
+async function verifyRegistrationAddress(env: Env, parsed: Row): Promise<Row> {
+  const district = String(parsed?.district || '').trim();
+  const thana = String(parsed?.upazila || parsed?.thana || '').trim();
+  const area = String(parsed?.area || '').trim().split(/[,،]/)[0].trim();
+  const base = { district, thana, area };
+  if (!district || !thana || !area)
+    return { ...base, ok: false, status: 'missing', source: 'missing_fields' };
+  const nD = normalizePlace(district), nT = normalizePlace(thana), nA = normalizePlace(area);
+  if (nA.length < 2 || /^\d+$/.test(nA) || ['আমার এলাকা','এলাকা','গ্রাম','বাসা','test','fake','unknown','নাই','জানি না'].includes(nA) ||
+      (nA === nD && nT !== nD))
+    return { ...base, ok: false, status: 'unverified', source: 'generic_area' };
+  // Local Dhaka list: known area name + known Dhaka thana.
+  if (nD === 'ঢাকা' && knownDhakaPlace(thana, DHAKA_THANAS) &&
+      (knownDhakaPlace(area, DHAKA_AREAS) || /^(সেক্টর|ব্লক|মিরপুর|উত্তরা|ধানমন্ডি|গুলশান|বনানী)\s*\d+$/.test(nA) || nA === nT))
+    return { ...base, ok: true, status: 'verified', source: 'local_dhaka_list' };
+  const cacheKey = 'addrverify:v1:' + [nD, nT, nA].join('|');
+  if (env.STATE) {
+    try { const c = await env.STATE.get(cacheKey);
+      if (c) { const j = JSON.parse(c); return { ...base, ...j, source: 'cache:' + (j.source || '') }; } } catch {}
+  }
+  const finish = async (out: Row) => {
+    console.log('ADDRESS_VERIFY ' + JSON.stringify({ district, thana, area, ok: !!out.ok, status: out.status, source: out.source }));
+    if (env.STATE) { try { await env.STATE.put(cacheKey,
+      JSON.stringify({ ok: !!out.ok, status: out.status, source: out.source }),
+      { expirationTtl: out.ok || out.status === 'mismatch' ? 30 * 24 * 3600 : 6 * 3600 }); } catch {} }
+    return { ...base, ...out };
+  };
+  const queries = [
+    '"' + area + '" "' + thana + '" "' + district + '" বাংলাদেশ এলাকা গ্রাম থানা জেলা',
+    '"' + area + '" "' + district + '" বাংলাদেশ এলাকা গ্রাম',
+  ];
+  let evidence = '';
+  for (const q of queries) {
+    const out = await webSearch(env, q).catch(() => '');
+    if (out) evidence = (evidence + ' | ' + out).slice(0, 4000);
+    if (placeEvidenceHas(evidence, area) &&
+        (placeEvidenceHas(evidence, thana) || placeEvidenceHas(evidence, district)))
+      return finish({ ok: true, status: 'verified', source: 'web_search_token' });
+    if (evidence && placeEvidenceHas(evidence, area)) break;
+  }
+  if (!evidence) return finish({ ok: false, status: 'unverified', source: 'search_no_evidence' });
+  // Strict AI judge for spelling variants (e.g. টেকনাগপাড়া/টেকনগপাড়া)
+  // or evidence that names the area under a different thana/district.
+  try {
+    const judged = await callAI(env, [
+      { role: 'system', content: 'You verify a Bangladesh registration address from web-search evidence only. Reply JSON only: {"status":"verified|mismatch|unverified"}. verified ONLY if the evidence explicitly places the exact area/village (or a clear spelling variant of it) in the stated thana or district. mismatch ONLY if evidence explicitly places that area in a different thana/district. Otherwise unverified. Search-result echoes of the query, unrelated places with a similar name, and absence of evidence are unverified, never verified.' },
+      { role: 'user', content: 'District: ' + district + '\nThana: ' + thana + '\nArea/village: ' + area + '\nEvidence:\n' + evidence.slice(0, 3000) },
+    ]);
+    const m = String(judged || '').match(/"status"\s*:\s*"(verified|mismatch|unverified)"/);
+    if (m && m[1] === 'verified') return finish({ ok: true, status: 'verified', source: 'web_search_ai_judge' });
+    if (m && m[1] === 'mismatch') return finish({ ok: false, status: 'mismatch', source: 'web_search_ai_judge' });
+  } catch {}
+  return finish({ ok: false, status: 'unverified', source: 'web_search_unconfirmed' });
+}
+function addressCorrectionMsg(check: Row, psid = ''): string {
+  const where = [check?.area, check?.thana, check?.district].filter(Boolean).join(', ');
+  const variants = check?.status === 'mismatch' ? [
+    'আপনার দেওয়া ঠিকানা (' + where + ') যাচাই করে মিল পাওয়া যায়নি, তাই রেজিস্ট্রেশন/অনুরোধ এখনো সম্পূর্ণ হয়নি। অনুগ্রহ করে সঠিক জেলা, থানা ও এলাকা/গ্রামের নাম লিখে পাঠান।',
+    'ঠিকানাটি (' + where + ') মিলছে না বলে রেজিস্ট্রেশন/অনুরোধ সম্পূর্ণ করা যায়নি। সঠিক এলাকা/গ্রামের নামের সঙ্গে ইউনিয়ন/ওয়ার্ড বা কাছের পরিচিত জায়গার নাম জানাবেন।',
+  ] : [
+    'আপনার দেওয়া এলাকা/গ্রাম “' + (check?.area || '') + '” (' + [check?.thana, check?.district].filter(Boolean).join(', ') + ') যাচাই করে নিশ্চিত হওয়া যায়নি, তাই রেজিস্ট্রেশন/অনুরোধ এখনো সম্পূর্ণ হয়নি। অনুগ্রহ করে সঠিক এলাকা/গ্রামের নাম, সঙ্গে ইউনিয়ন/ওয়ার্ড বা কাছের পরিচিত জায়গা/বাজারের নাম লিখে পাঠান।',
+    'এলাকার নামটি (“' + (check?.area || '') + '”) যাচাইয়ে মেলেনি, তাই রেজিস্ট্রেশন/অনুরোধ সম্পূর্ণ হয়নি। সঠিক এলাকা/গ্রামের নামের সঙ্গে ইউনিয়ন/ওয়ার্ড অথবা কাছের পরিচিত বাজার/জায়গার নাম পাঠাবেন।',
+  ];
+  let h = 0; const seed = String(psid) + where;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+  return variants[h % variants.length];
+}
+function isGenericPlaceName(v: unknown): boolean {
+  const n = normalizePlace(v);
+  return !n || n.length < 2 || /^\d+$/.test(n) ||
+    ['আমার এলাকা','এলাকা','গ্রাম','বাসা','test','fake','unknown','নাই','জানি না','সারা বাংলাদেশ','সারাদেশ'].includes(n);
+}
+// General place verification for non-registration mentions too
+// (service area, destination, job location, update, complaint).
+// Area-only names that exist in several districts are ambiguous and
+// must not be accepted without district/thana clarification.
+async function verifyPlaceName(env: Env, input: Row): Promise<Row> {
+  const area = String(input?.area || '').trim().split(/[,،]/)[0].trim();
+  const district = String(input?.district || '').trim();
+  const thana = String(input?.thana || input?.upazila || '').trim();
+  const context = String(input?.context || 'place');
+  const base = { district, thana, area, context };
+  if (!area) return { ...base, ok: false, status: 'missing', source: 'missing_area' };
+  if (isGenericPlaceName(area)) {
+    if (['সারা বাংলাদেশ','সারাদেশ'].includes(normalizePlace(area)))
+      return { ...base, ok: true, status: 'verified', source: 'countrywide' };
+    return { ...base, ok: false, status: 'unverified', source: 'generic_area' };
+  }
+  if (district && thana) return { ...(await verifyRegistrationAddress(env, { district, upazila: thana, area })), context };
+  const nA = normalizePlace(area), nD = normalizePlace(district), nT = normalizePlace(thana);
+  if ((!district || nD === 'ঢাকা') && (knownDhakaPlace(area, DHAKA_AREAS) || knownDhakaPlace(area, DHAKA_THANAS) ||
+      /^(সেক্টর|ব্লক|মিরপুর|উত্তরা|ধানমন্ডি|গুলশান|বনানী)\s*\d+$/.test(nA)))
+    return { ...base, district: district || 'ঢাকা', ok: true, status: 'verified', source: 'local_dhaka_list' };
+  if (district && nA === nD) return { ...base, ok: true, status: 'verified', source: 'district_name' };
+  const cacheKey = 'addrplace:v1:' + [nD, nT, nA].join('|');
+  if (env.STATE) {
+    try { const c = await env.STATE.get(cacheKey);
+      if (c) { const j = JSON.parse(c); return { ...base, ...j, source: 'cache:' + (j.source || '') }; } } catch {}
+  }
+  const finish = async (out: Row) => {
+    console.log('PLACE_VERIFY ' + JSON.stringify({ district, thana, area, context, ok: !!out.ok, status: out.status, source: out.source }));
+    if (env.STATE) { try { await env.STATE.put(cacheKey,
+      JSON.stringify({ ok: !!out.ok, status: out.status, source: out.source }),
+      { expirationTtl: out.ok || out.status === 'mismatch' ? 30 * 24 * 3600 : 6 * 3600 }); } catch {} }
+    return { ...base, ...out };
+  };
+  const queries = [
+    '"' + area + '"' + (thana ? ' "' + thana + '"' : '') + (district ? ' "' + district + '"' : '') + ' বাংলাদেশ এলাকা গ্রাম থানা জেলা',
+    '"' + area + '" বাংলাদেশ এলাকা গ্রাম কোন থানা কোন জেলা',
+  ];
+  let evidence = '';
+  for (const q of queries) {
+    const out = await webSearch(env, q).catch(() => '');
+    if (out) evidence = (evidence + ' | ' + out).slice(0, 4000);
+    if (placeEvidenceHas(evidence, area) &&
+        ((district && placeEvidenceHas(evidence, district)) || (thana && placeEvidenceHas(evidence, thana))))
+      return finish({ ok: true, status: 'verified', source: 'web_search_token' });
+    if (evidence && placeEvidenceHas(evidence, area) && (district || thana)) break;
+  }
+  if (!evidence) return finish({ ok: false, status: 'unverified', source: 'search_no_evidence' });
+  try {
+    const judged = await callAI(env, [
+      { role: 'system', content: 'You verify a Bangladesh place name from web-search evidence only. Reply JSON only: {"status":"verified|mismatch|ambiguous|unverified"}. verified ONLY if evidence explicitly places the exact area/village (or clear spelling variant) in the stated thana/district, or, when no thana/district was stated, evidence identifies one clear thana/district for it. ambiguous if the same area name clearly exists in multiple thanas/districts or evidence does not settle which one. mismatch ONLY if evidence explicitly places it in a different thana/district than stated. Otherwise unverified. Query echoes and absence of evidence are unverified.' },
+      { role: 'user', content: 'District: ' + (district || '(not stated)') + '\nThana: ' + (thana || '(not stated)') + '\nArea/village: ' + area + '\nContext: ' + context + '\nEvidence:\n' + evidence.slice(0, 3000) },
+    ], undefined, { builtinSearch: true });
+    const m = String(judged || '').match(/"status"\s*:\s*"(verified|mismatch|ambiguous|unverified)"/);
+    if (m && m[1] === 'verified') return finish({ ok: true, status: 'verified', source: 'web_search_ai_judge' });
+    if (m && m[1] === 'mismatch') return finish({ ok: false, status: 'mismatch', source: 'web_search_ai_judge' });
+    if (m && m[1] === 'ambiguous') return finish({ ok: false, status: 'ambiguous', source: 'web_search_ai_judge' });
+  } catch {}
+  return finish({ ok: false, status: district || thana ? 'unverified' : 'ambiguous', source: 'web_search_unconfirmed' });
+}
+async function verifyServiceArea(env: Env, parsed: Row): Promise<Row | null> {
+  const raw = String(parsed?.service_area || '').trim();
+  if (!raw) return null;
+  const first = raw.split(/[,،\/]/)[0].trim();
+  if (!first || ['সারা বাংলাদেশ','সারাদেশ','সব জেলা','সব এলাকা'].includes(normalizePlace(first)))
+    return { area: first, district: parsed?.district || '', thana: '', context: 'service_area', ok: true, status: 'verified', source: 'countrywide' };
+  if (normalizePlace(first) === normalizePlace(parsed?.district) ||
+      normalizePlace(first) === normalizePlace(parsed?.upazila || parsed?.thana) ||
+      normalizePlace(first) === normalizePlace(parsed?.area))
+    return { area: first, district: parsed?.district || '', thana: parsed?.upazila || '', context: 'service_area', ok: true, status: 'verified', source: 'same_as_registration' };
+  return verifyPlaceName(env, { area: first, district: parsed?.district || '', context: 'service_area' });
+}
+function placeMentionSignal(text: string): boolean {
+  const t = String(text || '');
+  if (/(জেলা|থানা|এলাকা|গ্রাম|ঠিকানা|ইউনিয়ন|ওয়ার্ড|রোড|সড়ক|বাজার|মোড়|চৌরাস্তা|সেবার এলাকা|কাজের এলাকা|গন্তব্য|পিকআপ|যাবো|যেতে হবে|অফিস|দোকান|বাসা|অভিযোগ|ঠিকানা বদল|এলাকা বদল|কাজের জায়গা|থাকি|থাকেন|অবস্থান)/.test(t)) return true;
+  for (const a of DHAKA_AREAS) if (t.includes(a)) return true;
+  for (const a of DHAKA_THANAS) if (t.includes(a)) return true;
+  return false;
+}
+async function addressPrecheck(env: Env, history: any[], text: string): Promise<Row | null> {
+  if (!placeMentionSignal(text) && !findMobileInText(text)) return null;
+  const convo = [...(Array.isArray(history) ? history.filter(h => h.role === 'user').map(h => h.content || '') : []), text]
+    .filter(Boolean).join('\n');
+  const mobile = findMobileInText(convo) || '';
+  const det = await deterministicParsedFromConvo(env, convo, inferRoleFromConvo(convo), mobile).catch(() => null) || {};
+  if (!det.upazila) { for (const t of DHAKA_THANAS) if (convo.includes(t)) { det.upazila = t; break; } }
+  if (!det.area) { for (const a of [...DHAKA_AREAS].sort((x, y) => y.length - x.length))
+    if (convo.includes(a) && normalizePlace(a) !== normalizePlace(det.upazila)) { det.area = a; break; } }
+  if (!det.district && (det.upazila && knownDhakaPlace(det.upazila, DHAKA_THANAS) ||
+      det.area && knownDhakaPlace(det.area, DHAKA_AREAS))) det.district = 'ঢাকা';
+  const context = /সেবার এলাকা|কাজের এলাকা|কাজ করবো/.test(text) ? 'service_area'
+    : /গন্তব্য|যাবো|যেতে হবে|পিকআপ/.test(text) ? 'destination'
+    : /অভিযোগ/.test(text) ? 'complaint'
+    : /বদল|পরিবর্তন|আপডেট/.test(text) ? 'address_update' : 'place_mention';
+  try {
+    if (det.district && det.upazila && det.area) {
+      const main = await verifyRegistrationAddress(env, det);
+      if (!main.ok) return { ...main, context };
+      const svc = await verifyServiceArea(env, det);
+      if (svc && !svc.ok) return svc;
+      return { ...main, context, service_area_check: svc || undefined };
+    }
+    if (det.service_area && det.district) return verifyServiceArea(env, det);
+    if (det.area && (det.district || det.upazila))
+      return verifyPlaceName(env, { area: det.area, district: det.district, thana: det.upazila, context });
+    if (det.area) return verifyPlaceName(env, { area: det.area, context });
+    if (det.service_area) return verifyPlaceName(env, { area: String(det.service_area).split(/[,،\/]/)[0], district: det.district, context: 'service_area' });
+  } catch { return { ok: false, status: 'needs_verification', source: 'precheck_error', context, area: det.area || '', thana: det.upazila || '', district: det.district || '' }; }
+  // Place signal present but deterministic extraction found no usable
+  // name: force the AI hierarchy (own knowledge -> built-in search
+  // where supported -> web_search tool) instead of silent acceptance.
+  return { ok: false, status: 'needs_verification', source: 'ai_hierarchy_required', context,
+    area: '', thana: det.upazila || '', district: det.district || '' };
+}
+
 // Context/session capacity test (Ira 2026-12-21): synthetic history only,
 // needle recall at start, no personal data, keys never returned.
 async function modelContextTest(env: Env, providerName: string, messageCount: number, charsPerMessage: number) {
@@ -1837,7 +2073,7 @@ HOW PROVIDERS GET WORK: If a provider asks how they will get a task or job, answ
 
 LICENCE: If a customer asks about a driving licence: if the provider said they have no licence, say they have none; if the provider said they have one, say exactly this meaning in clean Bangla: ড্রাইভার লাইসেন্স আছে বলেছেন, কিন্তু লাইসেন্সটি যাচাই করা নয়। Never write garbled licence sentences.
 
-ADDRESS: Verify district, thana, and এলাকা/গ্রাম fit together; if they do not match, ask; if wrong, ask for correction. If you do not know the address information, search the internet with the web_search function; do not accept a clearly fake place without checking.
+ADDRESS / PLACE VERIFICATION — ALWAYS, NOT ONLY REGISTRATION (Ira 2026-12-30): Whenever the user mentions ANY address or place name — registration district/thana/এলাকা/গ্রাম, provider service area, customer destination/pickup place, job location, address update, complaint address, union/ward, road/market/mor, or any other এলাকা/গ্রাম/thana/district name — verify it before accepting it, repeating it as fact, saving it, matching on it, or acting on it. Hierarchy: (1) verify from your own knowledge and the system address-check result when present (system result is truth); (2) if you are uncertain and your model/provider has built-in search, use built-in search; (3) if still uncertain, built-in search is unavailable, or no system result verified it, you MUST call the web_search tool for area + thana + district (or area + district). If unverified, mismatched, or ambiguous (same area name in several districts), do not say registration/request/update is complete and do not accept it as correct; ask for the correct এলাকা/গ্রাম name together with district/thana and union/ward or a nearby known place/market. Never accept a clearly fake or generic place name. House/holding/road and actual residence are not proven by area verification; never claim they are.
 
 CONVERSATION RULES: The latest service request is the active one; do not bring up old services, and first acknowledge the new request. Answer the user's real question first, then ask for remaining required information. Do not ask again for a preference already stated, such as which district or what kind of job. Do not forget the service/context from earlier discussion and ask the service type again if the function data or the last 20 messages contain it. Do not say only "information saved" every time; when information is complete, clearly say in Bangla that registration is complete (রেজিস্ট্রেশন সম্পূর্ণ হয়েছে) and what the next step is; do not ask again for a service area, thana, or any other information the user already gave. If the user is angry or complains, calmly express sorrow. If asked which model you are, say you are the কাছের সেবা assistant; never name a model and never claim to be human.
 
@@ -1886,6 +2122,7 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
   const messages = [
     { role: 'system', content: systemPromptFor(env, psid) },
     ...(catInfo?[{role:'system',content:catInfo}]:[]),
+    ...(state && state.addressCheck ? [{ role: 'system', content: 'ADDRESS CHECK (system truth, Ira 2026-12-30): ' + JSON.stringify(state.addressCheck) + '. If ok is true, the place is verified; do not ask for that area again. If status is needs_verification, the system could not extract/verify the place: verify from your own knowledge first, then built-in search where supported, then MUST call web_search before accepting/repeating/saving/using it. If ok is not true for any other status, it is unverified/mismatched/ambiguous: registration/request/update is NOT complete, do not say রেজিস্ট্রেশন সম্পূর্ণ হয়েছে, do not accept the place, ask for the correct এলাকা/গ্রাম name with district/thana and union/ward or a nearby known place/market.' }] : []),
     ...(state && (state.session || state.summary) ? [{ role: 'system', content: 'সেশন তথ্য: ' + JSON.stringify(state.session || {}) + (state.summary ? '\nআগের কথোপকথনের সারসংক্ষেপ: ' + state.summary : '') }] : []),
     ...(state && state.history ? state.history : [{ role: 'user', content: text }]),
     ...(prefetched.length ? [
@@ -1895,7 +2132,7 @@ async function aiReply(env: Env, psid: string, text: string, state: Conversation
       ...prefetched.map((f, i) => ({ role: 'tool', tool_call_id: 'prefetch_' + (i + 1), content: f.result })),
     ] : []),
   ];
-  const out = await callAI(env, messages, psid, state.typingCallbacks);
+  const out = await callAI(env, messages, psid, { ...(state.typingCallbacks || {}), builtinSearch: !!(state && state.addressCheck) });
   if (!out) return out;
   const guarded = guardOutputReply(stripToolMarkup(out), { otpOff: !otpRequiredFor(env, psid), userText: text, psid });
   // Unknown operational info: AI says it will check -> email Ira (deduped
@@ -3447,15 +3684,57 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   // Fill parser-missed fields from chat-stated text only (never invent).
   const det = extractKnownFields(lead.full_info);
   for (const k of ['experience', 'service_area', 'note']) if (!p[k] && det[k]) p[k] = det[k];
-  lead.mobile='0'+normMobile(lead.mobile).slice(3); // 8801XXXXXXXXX -> 01XXXXXXXXX (chaos-pg caught slice(2) bad_mobile bug) if(p) p.mobile=lead.mobile;
+  lead.mobile = '0' + normMobile(lead.mobile).slice(3); // 8801XXXXXXXXX -> 01XXXXXXXXX
+  if (p && !p.mobile) p.mobile = lead.mobile;
   const validMobile = /^01[3-9]\d{8}$/.test(String(lead.mobile||''));
   if (p.role === 'customer' && !p.address && p.area && p.upazila && p.district)
     p.address = [p.area, p.upazila, p.district].join(', ');
   // Customer may register without naming a service (Ira 2026-12-29);
   // provider service stays compulsory. Service only gates a request.
   const clear = (p.role === 'provider' || p.role === 'customer') && validMobile && p.name && (p.role === 'customer' || p.service) && p.district && p.upazila && p.area && (p.role !== 'customer' || p.address);
-  const status = clear ? 'imported' : 'needs_review';
-  const reason = clear ? null : [!validMobile && 'bad_mobile', !p.name && 'no_name', p.role==='provider' && !p.service && 'no_service', !p.district && 'no_district', !p.upazila && 'no_thana', !p.area && 'no_area', p.role==='customer' && !p.address && 'no_address', !(p.role==='provider'||p.role==='customer') && 'unknown_role'].filter(Boolean).join(',');
+  let status = clear ? 'imported' : 'needs_review';
+  let reason = clear ? null : [!validMobile && 'bad_mobile', !p.name && 'no_name', p.role==='provider' && !p.service && 'no_service', !p.district && 'no_district', !p.upazila && 'no_thana', !p.area && 'no_area', p.role==='customer' && !p.address && 'no_address', !(p.role==='provider'||p.role==='customer') && 'unknown_role'].filter(Boolean).join(',');
+  // Mandatory address/area gate (Ira 2026-12-30): central safety net
+  // for every insert path (normal, OTP completion, admin reprocess).
+  // An existing user's unchanged district+thana+area (and unchanged
+  // service_area) is not re-searched or blocked; a new/changed
+  // unverified place is staged needs_review and never overwrites the
+  // existing registration, imports, or creates a request.
+  let addressCheck: Row | null = null;
+  {
+    const tbl0 = p.role === 'provider' ? 'providers' : (p.role === 'customer' ? 'customers' : null);
+    let ex0: Row | null = null;
+    if (tbl0 && validMobile) {
+      try { ex0 = await env.DB.prepare(`SELECT id,district,upazila,area${tbl0 === 'providers' ? ',service_area' : ''} FROM ${tbl0} WHERE mobile=?`)
+        .bind('0' + normMobile(lead.mobile).slice(3)).first(); } catch {}
+    }
+    const sameTriple = !!(ex0 && p.district && p.upazila && p.area &&
+      normalizePlace(ex0.district) === normalizePlace(p.district) &&
+      normalizePlace(ex0.upazila) === normalizePlace(p.upazila) &&
+      normalizePlace(ex0.area) === normalizePlace(p.area));
+    if (p.district && p.upazila && p.area && !sameTriple)
+      addressCheck = await verifyRegistrationAddress(env, p).catch(() => ({ ok: false, status: 'unverified', source: 'verify_error', district: p.district, thana: p.upazila, area: p.area }));
+    if ((!addressCheck || addressCheck.ok) && p.role === 'provider' && p.service_area &&
+        !(ex0 && normalizePlace(ex0.service_area) === normalizePlace(p.service_area))) {
+      const svcCheck = await verifyServiceArea(env, p).catch(() => null);
+      if (svcCheck && !svcCheck.ok) addressCheck = svcCheck;
+      else if (svcCheck && !addressCheck) addressCheck = svcCheck;
+    }
+    if (addressCheck && !addressCheck.ok) {
+      status = 'needs_review';
+      reason = addressCheck.status === 'mismatch' ? 'address_mismatch'
+        : addressCheck.context === 'service_area' ? 'service_area_unverified' : 'area_unverified';
+      p.address_check = addressCheck;
+      const prev = await env.DB.prepare('SELECT status FROM lead_staging WHERE kv_key=?').bind(lead.key).first().catch(() => null);
+      if (prev && prev.status !== 'imported')
+        await env.DB.prepare('DELETE FROM lead_staging WHERE kv_key=?').bind(lead.key).run().catch(() => {});
+      if (!prev || prev.status !== 'imported')
+        await env.DB.prepare('INSERT OR IGNORE INTO lead_staging(kv_key,psid,role,mobile,full_info,at,status,parsed,reason) VALUES (?,?,?,?,?,?,?,?,?)')
+          .bind(lead.key, lead.psid, p.role, lead.mobile, lead.full_info, lead.at, 'needs_review', JSON.stringify(p), reason).run().catch(() => {});
+      return { status: 'needs_review', reason, address_check: addressCheck };
+    }
+    if (addressCheck) p.address_check = addressCheck;
+  }
   // Later messages must update an existing registration (experience /
   // service_area / note / service_type), duplicate-checked by mobile,
   // filling/updating only with non-null chat-stated values.
@@ -3553,14 +3832,14 @@ async function insertLeadD1(env: Env, lead: Row, parsed?: Row): Promise<Row> {
   }
   if (env.STATE && lead.psid) { try { await env.STATE.delete('notify_off:' + lead.psid); } catch {} }
   if (isTelegramPsid(lead.psid)) await setTgKeyboardState(env, lead.psid, 'done');
-  return { status, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
+  return { status, address_check: addressCheck || undefined, id: rowId, category_id: cat ? cat.id : null, category_ids: catList.map((c: any) => c.id), request_id: requestId, notified, places_known: providerPlaces.length > 0, places: providerPlaces, mobile_confirmed: !!lead.verified, otp_bypass: !!lead.otp_bypass };
 }
 export const __test = { handleCallConfirmation, CALL_HOLD_TIMEOUT_MIN, callHoldAsk, numberHoldAsk, numberOkRetryMsg, callMissedRetryMsg, startNumberChangeOtp, applyNumberChange, handleNumberChangeRequest, handleNumberChangeOtpReply, handleContactNumberChange, handlePrivacyRequest, handleRegistrationCancel, handleCancelRequest, missingEssentialInfo, numberedMissingMsg, sendMissingOnce, callFollowUp, insertLeadD1, notifyProvidersForRequest, handleProviderAccept, handleJobDecision, acceptProviderMessage, acceptCustomerMessage, ensureAcceptUpdateLine, ACCEPT_UPDATE_LINES, autoCancelStale, parseJobButton, jobButtonData, jobTelegramMarkup, jobQuickReplies, retireProposalMessages, scrubProposalFromSession, handleTextAI, escalateStale, ensureFeatures, askGotJob, handleGotJobReply, handleSalaryReply, markPayConfirmed, askPayBothSides, payFollowUp, payAskMsg, PAY_ASK_AFTER_MS, parseExpectedFollowupAt, completionMismatchReask, reopenCompletionWont, askProviderPlaces, handlePlaceAnswer, recordPlaceActual, scheduleAiRetry, processAiRetries, verifiedRegistration, guardVerifiedOtpReply, guardOtpOffReply, guardOutputReply, otpEnabled, otpRequiredFor, handleTelegramOtpReply, extractOtpCandidate, aiToolsFor, systemPromptFor, asksForOtpCode, extractKnownFields, verifyOtpCode, resendOtp, isOtpResendRequest, startOtpVerification, registrationContext, explicitOtpCodeRequest, guardCodeSentClaim, aiReply, __resetProviderCooldowns: () => providerCooldownUntil.clear(), sendSmart, appendSession, logChat, adminConversations, adminConversation, adminReply, onRealtimeEvent, emitRealtime, handleTelegramLinking, inboxRegistration, maskMobile, validPsid, parsePlaces, guessPlaces, CATEGORY_PLACES, PLACE_BN, WAITING_MSG, WAITING_MSGS, WAITING_AFTER_MS, FALLBACK_MSG, callAI, AI_PHASE1_TIMEOUT_MS, TYPING_REFRESH_MS, startTypingGuard, stopTypingGuard, typingPhaseCallbacks, __typingGuardActive: (psid: string) => typingGuards.has(psid), startWaitingGuard, enqueueText, lastMessageSentAt, lastRealMessageSentAt, getRegistrationData, getOrderData, getTaskData, getMessageHistory, fetchMetaConversation, fetchAllConversations, startSyncConversations, getSyncStatus, runAiTool, stripToolMarkup, webSearch, cleanSearchQuery, SUMMARY_PROMPT, neededDataTools, send, senderAction, isSendRestricted, fbCooldownUntil, isRestrictionError, isHardRestrictionError, parseFbRestrictionUntil, fbRestrictionState, clearFbRestriction,
   emailRestrictionAlert, maybeSmsFallback, isImportantReply,
   __resetFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0;
     fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear();
     senderActionCooldownUntil = 0; fbRestrictionEmailAt = 0; fbRestrictionLoaded = true; },
-  channelWording, workLineFor, messengerReferralText, TG_REFERRAL_VARIANTS, MSG_WORK_LINE, TG_WORK_LINE, TG_CONTACT_KEYBOARD, setTgKeyboardState, handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, handleTelegramUpdate, telegramSend, telegramApi, isTelegramPsid, telegramConfigured, __resetTelegramCooldown: () => { telegramCooldownUntil = 0; telegramLastSendAt.clear(); telegramLastTypingAt.clear(); telegramRemoveKeyboardNext.clear(); telegramContactKeyboardPsids.clear(); telegramKeyboardDonePsids.clear(); }, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
+  channelWording, workLineFor, messengerReferralText, TG_REFERRAL_VARIANTS, MSG_WORK_LINE, TG_WORK_LINE, TG_CONTACT_KEYBOARD, setTgKeyboardState, handleNonTextInbound, enqueueNonText, NON_TEXT_REPLY, handleTelegramUpdate, handleTelegramUpdateInternal, handleMessengerEvent, storeReceipt, processReceipt, drainReceipts, receiptStats, cleanupRetention, drainQueue, processQueue, verifyRegistrationAddress, verifyPlaceName, verifyServiceArea, addressPrecheck, addressCorrectionMsg, normalizePlace, placeMentionSignal, telegramSend, telegramApi, isTelegramPsid, telegramConfigured, __resetTelegramCooldown: () => { telegramCooldownUntil = 0; telegramLastSendAt.clear(); telegramLastTypingAt.clear(); telegramRemoveKeyboardNext.clear(); telegramContactKeyboardPsids.clear(); telegramKeyboardDonePsids.clear(); }, NON_TEXT_RETRY_MARKER, __expireFbRestriction: () => { fbGlobalCooldownUntil = 0; fbHardRestrictionUntil = 0; fbHardRestrictionInfo = null; fbPsidCooldownUntil.clear(); senderActionCooldownUntil = 0; } };
 
 
 // OTP mobile verification (Ira 2026-12-20, BulkSMSBD)
@@ -3870,7 +4149,11 @@ async function verifyOtpCode(env: Env, psid: string, codeRaw: string): Promise<R
   if (p.lead) p.lead.verified = true;
   let res = null; try { res = await insertLeadD1(env, p.lead, p.parsed); } catch (e: any) { console.log('otp insert fail', e.message); }
   const missing = missingEssentialInfo(p.parsed || {}, (p.lead && p.lead.role) || 'unknown');
-  return { ok: true, status: 'verified', registration: res ? res.status : null,
+  const addrCheck = res && res.address_check ? res.address_check : null;
+  if (addrCheck && !addrCheck.ok)
+    missing.push('সঠিক এলাকা/গ্রামের নাম, সঙ্গে ইউনিয়ন/ওয়ার্ড বা কাছের পরিচিত জায়গা/বাজারের নাম');
+  return { ok: true, status: addrCheck && !addrCheck.ok ? 'verified_address_unverified' : 'verified',
+    registration: res ? res.status : null, address_check: addrCheck || undefined,
     provider_id: res && p.lead && p.lead.role === 'provider' ? res.id : null,
     category_ids: res ? (res.category_ids || [res.category_id]) : [],
     places_known: !!(res && res.places_known), notified: res ? (res.notified || 0) : 0,
@@ -4012,7 +4295,7 @@ function guardCodeSentClaim(reply: string): string {
 }
 function otpFailNotice(psid: string): string {
   return isTelegramPsid(psid)
-    ? 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না, তাই রেজিস্ট্রেশন এখনো সম্পূর্ণ হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন, অথবা নিজের মোবাইল নম্বরটি কন্টাক্ট বাটন চেপে শেয়ার করুন।'
+    ? 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না, তাই রেজিস্ট্রেশন/অনুরোধ এখনো সম্পূর্ণ হয়নি। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন, অথবা নিজের মোবাইল নম্বরটি কন্টাক্ট বাটন চেপে শেয়ার করুন।'
     : 'দুঃখিত, এই মুহূর্তে যাচাই কোড পাঠানো যাচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।';
 }
 async function stageOtpIncomplete(env: Env, lead: Row, parsed: Row, reason: string) {
@@ -4036,6 +4319,19 @@ async function startOtpVerification(env: Env, psid: string, mobile: string, lead
   try { pendingOtp = JSON.parse(await env.STATE.get('otp:' + psid) || 'null'); } catch {}
   if (pendingOtp && normMobile(pendingOtp.mobile) === normMobile(mobile) && Date.now() < pendingOtp.exp)
     return { status: 'already_pending', sent: false };
+  // Address gate before any OTP SMS is sent (Ira 2026-12-30).
+  if (parsed && parsed.district && parsed.upazila && parsed.area) {
+    const addrCheck = await verifyRegistrationAddress(env, parsed).catch(() => null);
+    const svcCheck = addrCheck && addrCheck.ok && role === 'provider'
+      ? await verifyServiceArea(env, parsed).catch(() => null) : null;
+    const badCheck = addrCheck && !addrCheck.ok ? addrCheck : (svcCheck && !svcCheck.ok ? svcCheck : null);
+    if (badCheck) {
+      await stageOtpIncomplete(env, lead, { ...parsed, address_check: badCheck },
+        badCheck.status === 'mismatch' ? 'address_mismatch' : 'area_unverified');
+      if (!opts.noNotice) await send(env, psid, addressCorrectionMsg(badCheck, psid));
+      return { status: 'address_unverified', sent: false, registration_complete: false, address_check: badCheck };
+    }
+  }
   if (!env.SMS_API_KEY) {
     await failLog(env, 'sms_otp', { psid, error: 'sms_api_key_missing' });
     await stageOtpIncomplete(env, lead, parsed, 'otp_sms_unavailable');
@@ -4123,6 +4419,9 @@ async function handleTelegramOtpReply(env: Env, psid: string, text: string): Pro
     if (r.ok && r.num_change) {
       if (r.num_change.kind === 'number_hold') return reply('ধন্যবাদ, নতুন মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে।');
       return reply('ধন্যবাদ, নতুন মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে এবং আপনার রেজিস্ট্রেশনে নম্বরটি পরিবর্তন করা হয়েছে।');
+    }
+    if (r.ok && r.address_check && !r.address_check.ok) {
+      return reply('ধন্যবাদ, মোবাইল নম্বর যাচাই সম্পন্ন হয়েছে। ' + addressCorrectionMsg(r.address_check, psid));
     }
     if (r.ok) {
       const miss: string[] = Array.isArray(r.missing) ? r.missing : [];
@@ -4454,7 +4753,8 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     session.turns = (session.turns || 0) + 1; session.lastActivity = now;
     // Waiting guard (started at receipt) sends WAITING_MSG at 15s if no
     // outbound yet; AI keeps trying with no total time budget (Ira).
-    let reply = await aiReply(env, psid, text, { history, session, summary, typingCallbacks: typingPhaseCallbacks(env, psid) });
+    const addressCheck = await addressPrecheck(env, history.slice(0, -1), text).catch(() => null);
+    let reply = await aiReply(env, psid, text, { history, session, summary, addressCheck, typingCallbacks: typingPhaseCallbacks(env, psid) });
     let waitingSent = guard.waitingSent;
     // AI failed on all providers (any stage incl. summary): waiting alone
     // is not final — schedule retry 20m x3 then FALLBACK_MSG, guaranteed
@@ -4575,6 +4875,37 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     const lead: Row = { key: 'lead:' + psid + ':' + m[0] + ':' + leadRole + ':' + svcKey, psid, role: leadRole, full_info: complete ? userConvo : text, mobile: m[0], at: new Date().toISOString() };
     if (env.STATE) { const leadVal = JSON.stringify(lead); await env.STATE.put(lead.key, leadVal); await env.STATE.put('lead:' + psid, leadVal); }
 
+    // Address gate after parsing, before OTP/insert/request (Ira
+    // 2026-12-30). insertLeadD1 re-checks as central safety net; here
+    // we also make sure the user actually gets a correction message
+    // (once) if the AI reply did not already ask for it.
+    if (parsedNow && parsedNow.district && parsedNow.upazila && parsedNow.area) {
+      let gateCheck: Row | null = (addressCheck && addressCheck.area &&
+        normalizePlace(addressCheck.area) === normalizePlace(parsedNow.area) &&
+        normalizePlace(addressCheck.district) === normalizePlace(parsedNow.district))
+        ? addressCheck : await verifyRegistrationAddress(env, parsedNow).catch(() => null);
+      if (gateCheck && gateCheck.ok && leadRole === 'provider' && parsedNow.service_area) {
+        const svcCheck = await verifyServiceArea(env, parsedNow).catch(() => null);
+        if (svcCheck && !svcCheck.ok) gateCheck = svcCheck;
+      }
+      if (gateCheck && !gateCheck.ok) {
+        parsedNow.address_check = gateCheck;
+        try { await insertLeadD1(env, lead, parsedNow); } catch (e: any) { await failLog(env, 'address_gate_stage', { psid, error: e.message }); }
+        const alreadyAsked = /(সঠিক|যাচাই|মিল)[^\n]{0,80}(এলাকা|গ্রাম)|(এলাকা|গ্রাম)[^\n]{0,80}(সঠিক|যাচাই|মিল|ইউনিয়ন|ওয়ার্ড)/.test(reply || '');
+        if (!alreadyAsked) {
+          const correction = addressCorrectionMsg(gateCheck, psid);
+          const sentCorr: any = await send(env, psid, correction);
+          if (sentCorr && sentCorr.ok) {
+            history.push({ role: 'assistant', content: correction });
+            history = history.slice(-20);
+            if (env.STATE) await env.STATE.put('hist:' + psid, JSON.stringify(history), { expirationTtl: 60 * 60 * 24 * 365 });
+            await logChat(env, psid, 'assistant', correction).catch(() => {});
+          }
+        }
+        return;
+      }
+      if (gateCheck) parsedNow.address_check = gateCheck;
+    }
     // OTP gate: do not insert/count until mobile verified by SMS code.
     // Temporary OTP-off experiment (Ira 2026-12-22): when OTP_ENABLED is
     // false, complete essential information inserts immediately with
@@ -4598,6 +4929,8 @@ async function handleTextAI(env: Env, psid: string, textRaw: string, receivedAt 
     lead.otp_bypass = !otpRequiredFor(env, psid) && !verified;
     let leadResult = null;
     try { leadResult = await insertLeadD1(env, lead, parsedNow); } catch (e: any) { await failLog(env,'d1_insert',{psid,error:e.message}); }
+    if (leadResult && leadResult.address_check && !leadResult.address_check.ok)
+      await send(env, psid, addressCorrectionMsg(leadResult.address_check, psid)).catch(() => null);
     if (leadResult && leadRole === 'provider' && leadResult.status === 'imported' && !leadResult.places_known)
       await askProviderPlaces(env, psid, leadResult.id, leadResult.category_ids || [leadResult.category_id]);
     if (leadResult && leadRole === 'customer' && leadResult.status === 'imported' && !leadResult.duplicate_request) {
@@ -4812,6 +5145,128 @@ async function drainQueue(env: Env){
 }
 
 
+// ===== Durable inbound receipts (Ira 2026-12-30: app must not miss
+// messages) =====
+// Webhook handlers store a receipt row BEFORE acknowledging (200).
+// Only then is processing started in the background. A crash/sleep/
+// restart after ack therefore cannot lose the message: pending
+// receipts are drained on schedule. Dedupe is the unique
+// (channel,event_id) receipt, written durably first — never a
+// pre-processing "seen" mark that could block a retry after a crash.
+// Payload is short-lived: cleared (NULL) when processing completes;
+// done receipts are retention-deleted after 7 days, pending receipts
+// are NEVER retention-deleted. Payloads are never logged (they may
+// contain a mobile number or an OTP code the user sent).
+let receiptsReady = false;
+async function ensureReceipts(env: Env) {
+  if (!env.DB || receiptsReady) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS inbound_receipts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL,
+    event_id TEXT NOT NULL, payload TEXT, status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0, next_at BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT, created_at BIGINT NOT NULL, processed_at BIGINT,
+    UNIQUE(channel,event_id))`).run();
+  try { await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_receipts_status_next ON inbound_receipts(status,next_at,id)').run(); } catch {}
+  receiptsReady = true;
+}
+async function storeReceipt(env: Env, channel: string, eventId: string, payload: Row): Promise<Row> {
+  if (!env.DB) throw new Error('DB binding missing: cannot store receipt');
+  await ensureReceipts(env);
+  const ins = await env.DB.prepare(`INSERT OR IGNORE INTO inbound_receipts
+    (channel,event_id,payload,status,attempts,next_at,created_at)
+    VALUES (?,?,?,'pending',0,0,?)`)
+    .bind(channel, eventId, JSON.stringify(payload), Date.now()).run();
+  const row = await env.DB.prepare('SELECT id,channel,event_id,status,attempts,next_at FROM inbound_receipts WHERE channel=? AND event_id=?')
+    .bind(channel, eventId).first();
+  if (!row) throw new Error('receipt store failed');
+  return { ...row, inserted: !!(ins.meta && ins.meta.changes) };
+}
+async function processReceipt(env: Env, receiptId: number): Promise<Row> {
+  await ensureReceipts(env);
+  const claim = await env.DB.prepare(`UPDATE inbound_receipts
+    SET status='processing', attempts=attempts+1
+    WHERE id=? AND status='pending'`).bind(receiptId).run();
+  if (!claim.meta || !claim.meta.changes) return { ok: true, skipped: true };
+  const row = await env.DB.prepare('SELECT * FROM inbound_receipts WHERE id=?').bind(receiptId).first();
+  if (!row) return { ok: false, missing: true };
+  try {
+    const payload = JSON.parse(String(row.payload || '{}'));
+    if (row.channel === 'telegram') await handleTelegramUpdateInternal(env, payload);
+    else if (row.channel === 'messenger') await handleMessengerEvent(env, payload);
+    else throw new Error('unknown receipt channel');
+    await env.DB.prepare(`UPDATE inbound_receipts
+      SET status='done', payload=NULL, last_error=NULL, processed_at=? WHERE id=?`)
+      .bind(Date.now(), receiptId).run();
+    return { ok: true, done: true };
+  } catch (e: any) {
+    const attempts = Number(row.attempts || 0) + 1;
+    const backoff = Math.min(3600000, 30000 * Math.pow(2, Math.min(7, attempts - 1)));
+    const safeError = String(e && e.message || e).replace(/(?:\+?880|0)1[3-9]\d{8}/g, '[mobile]').slice(0, 300);
+    await env.DB.prepare(`UPDATE inbound_receipts
+      SET status='pending', next_at=?, last_error=? WHERE id=?`)
+      .bind(Date.now() + backoff, safeError, receiptId).run().catch(() => {});
+    await failLog(env, 'receipt_process', { error: row.channel + ' receipt ' + receiptId + ': ' + safeError }).catch(() => {});
+    return { ok: false, retry_at: Date.now() + backoff };
+  }
+}
+async function drainReceipts(env: Env): Promise<number> {
+  if (!env.DB) return 0;
+  await ensureReceipts(env);
+  // Recover receipts a crashed processor left mid-flight (>10 min).
+  await env.DB.prepare(`UPDATE inbound_receipts SET status='pending', next_at=0
+    WHERE status='processing' AND created_at < ?`).bind(Date.now() - 10 * 60 * 1000).run().catch(() => {});
+  const rows = (await env.DB.prepare(`SELECT id FROM inbound_receipts
+    WHERE status='pending' AND next_at<=? ORDER BY id LIMIT 20`).bind(Date.now()).all()).results || [];
+  let done = 0;
+  for (const r of rows) { const out = await processReceipt(env, Number(r.id)).catch(() => null); if (out && out.done) done++; }
+  return done;
+}
+async function receiptStats(env: Env): Promise<Row> {
+  try {
+    await ensureReceipts(env); await ensureQueue(env);
+    const one = async (sql: string) => { const r = await env.DB.prepare(sql).first(); return r ? Number(Object.values(r)[0] || 0) : 0; };
+    const oldest = await env.DB.prepare(`SELECT MIN(created_at) AS oldest FROM inbound_receipts WHERE status IN ('pending','processing')`).first().catch(() => null);
+    return {
+      receipts_pending: await one("SELECT COUNT(*) FROM inbound_receipts WHERE status='pending'"),
+      receipts_processing: await one("SELECT COUNT(*) FROM inbound_receipts WHERE status='processing'"),
+      receipts_done: await one("SELECT COUNT(*) FROM inbound_receipts WHERE status='done'"),
+      receipts_oldest_pending_at: oldest && oldest.oldest ? new Date(Number(oldest.oldest)).toISOString() : null,
+      msg_queue_pending: await one("SELECT COUNT(*) FROM msg_queue WHERE status='pending'"),
+      msg_queue_processing: await one("SELECT COUNT(*) FROM msg_queue WHERE status='processing'"),
+      msg_queue_done: await one("SELECT COUNT(*) FROM msg_queue WHERE status='done'"),
+    };
+  } catch (e: any) { return { error: String(e && e.message || e).slice(0, 200) }; }
+}
+// Messenger single-event dispatch (called only from a durable receipt).
+async function handleMessengerEvent(env: Env, payload: Row): Promise<void> {
+  const entryId = String(payload?.entry_id || '');
+  const event = payload?.event || {};
+  const psid = event.sender && event.sender.id;
+  if (!psid || String(psid) === entryId) return;
+  if (event.message && event.message.is_echo) return;
+  const mid = (event.message && event.message.mid) || payload?.event_id || '';
+  if (event.message && typeof event.message.text === 'string' && event.message.text.trim())
+    await enqueueText(env, psid, event.message.text, mid);
+  else if (event.message && event.message.quick_reply && (event.message.quick_reply.payload || event.message.quick_reply.title))
+    await enqueueText(env, psid, parseJobButton(String(event.message.quick_reply.payload || '')) ? event.message.quick_reply.payload : (event.message.quick_reply.title || event.message.quick_reply.payload), mid);
+  else if (event.message) {
+    const atts = event.message.attachments || [];
+    const kind = event.message.sticker_id ? 'sticker' : atts.length ? String(atts[0].type || 'attachment') : 'like';
+    await enqueueNonText(env, psid, kind, mid);
+  }
+  else if (event.postback && (event.postback.title || event.postback.payload))
+    await enqueueText(env, psid, ((event.postback.referral && event.postback.referral.ref) === 'DELETE_DATA') ? 'আমার তথ্য মুছে দিন' : (event.postback.title || event.postback.payload), mid);
+  else if (event.referral && event.referral.ref === 'DELETE_DATA')
+    await enqueueText(env, psid, 'আমার তথ্য মুছে দিন', mid);
+}
+async function messengerEventId(entryId: string, event: Row): Promise<string> {
+  const mid = event?.message?.mid;
+  if (mid) return 'mid:' + String(mid);
+  const raw = entryId + '|' + JSON.stringify(event || {});
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+  return 'evt:' + [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 40);
+}
+
 // ===== Telegram webhook update handling (Ira 2026-12-27) =====
 // Private chats only (group messages ignored: no group spam surface).
 // Text/caption/contact/button all enter the SAME queue -> handleTextAI
@@ -4822,15 +5277,12 @@ const TG_KEYBOARD = { keyboard: [
   [{ text: 'সেবা দেবো' }, { text: 'সেবা নেবো' }],
   [{ text: 'আমার মোবাইল নম্বর পাঠান', request_contact: true }],
 ], resize_keyboard: true, one_time_keyboard: true };
-async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
+async function handleTelegramUpdateInternal(env: Env, update: Row): Promise<void> {
   const updateId = Number(update?.update_id);
   if (!Number.isFinite(updateId)) return;
   const mid = 'tgupd:' + updateId;
-  if (env.STATE) {
-    const seenKey = 'tg:update:' + updateId;
-    if (await env.STATE.get(seenKey)) return; // duplicate delivery
-    await env.STATE.put(seenKey, '1', { expirationTtl: 86400 });
-  }
+  // Dedupe is the durable receipt unique key + msg_queue mid, both
+  // written before/with processing — no pre-processing seen mark.
   const cb = update.callback_query;
   if (cb) {
     const chatId = cb.message?.chat?.id; const fromId = cb.from?.id;
@@ -4862,7 +5314,8 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
     }
     return;
   }
-  const msg = update.message;
+  const edited = !update.message && !!update.edited_message;
+  const msg = update.message || update.edited_message;
   if (!msg || !msg.chat || msg.chat.type !== 'private' || !msg.from || msg.from.is_bot) return;
   const chatId = Number(msg.chat.id); const fromId = Number(msg.from.id);
   if (!Number.isFinite(chatId) || chatId !== fromId) return;
@@ -4870,7 +5323,7 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
   if (env.STATE) await env.STATE.put('lastin:' + psid, String(Date.now()), { expirationTtl: 60 * 60 * 24 * 365 });
   const rawText = typeof msg.text === 'string' ? msg.text
     : (typeof msg.caption === 'string' ? msg.caption : '');
-  const text = rawText.trim().slice(0, 8000); // malformed/huge guard
+  const text = rawText.trim().slice(0, 100000); // safety cap only; Telegram text max is far below this
   if (/^\/(start|help)(@\w+)?(\s|$)/.test(text)) {
     const kbState = env.STATE ? await env.STATE.get('tgkb:' + psid).catch(() => null) : null;
     const kb = kbState === 'done' || telegramKeyboardDonePsids.has(psid) ? { remove_keyboard: true }
@@ -4907,15 +5360,27 @@ async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
     return;
   }
   if (text) {
+    if (edited) { await enqueueText(env, psid, 'সংশোধিত মেসেজ: ' + text, mid); return; }
     if (await handleTelegramLinking(env, psid, text)) return;
     if (/^(সেবা\s*(দেবো|দেব|দিবো|দিব|নেবো|নেব|নিবো|নিব)|seba\s*(dibo|debo|nibo|nebo))[\s।.!]*$/i.test(text))
       await setTgKeyboardState(env, psid, 'contact');
     await enqueueText(env, psid, text, mid); return;
   }
+  if (edited) return; // edited non-text: no new exact reply, nothing to register
   const kind = msg.photo ? 'photo' : msg.voice ? 'voice' : msg.audio ? 'audio'
     : msg.video ? 'video' : msg.document ? 'document' : msg.sticker ? 'sticker'
     : msg.location ? 'location' : 'attachment';
   await enqueueNonText(env, psid, kind, mid);
+}
+
+// Public entry: durable receipt first, then process. Direct callers
+// (chaos/admin) get the same no-miss guarantee as the webhook route.
+async function handleTelegramUpdate(env: Env, update: Row): Promise<void> {
+  const updateId = Number(update?.update_id);
+  if (!Number.isFinite(updateId)) return;
+  if (!env.DB) { await handleTelegramUpdateInternal(env, update); return; }
+  const receipt = await storeReceipt(env, 'telegram', 'tgupd:' + updateId, update);
+  if (receipt.status === 'pending') await processReceipt(env, Number(receipt.id));
 }
 
 const LANDING = `<!doctype html>
@@ -4987,7 +5452,8 @@ footer{text-align:center;margin-top:26px;font-size:15px}footer a{color:#0f766e;f
 </body>
 </html>`;
 // Storage retention (Ira 2026-12-21): keep storage from growing forever.
-// fail_logs 30 days, finished ai_retry 7 days, stale msg_queue 7 days.
+// fail_logs 30 days, finished ai_retry 7 days, DONE msg_queue/receipts
+// 7 days. Pending/processing queue+receipt rows are never deleted.
 // Registration/order/match data is NEVER deleted here. Sessions keep the
 // 1-year kv TTL rule. Runs at most once/day (kv guard), cheap deletes.
 let lastRetentionCleanupAt = 0;
@@ -5006,8 +5472,9 @@ async function cleanupRetention(env: Env) {
   try {
     const a = await env.DB.prepare('DELETE FROM fail_logs WHERE at < ?').bind(iso(now - 30 * day)).run();
     const b = await env.DB.prepare("DELETE FROM ai_retry WHERE status IN ('done','expired','fallback','superseded') AND created_at < ?").bind(iso(now - 7 * day)).run();
-    const c = await env.DB.prepare('DELETE FROM msg_queue WHERE created_at < ?').bind(now - 7 * day).run().catch(() => null);
-    console.log('retention cleanup fail_logs', a?.meta?.changes ?? 0, 'ai_retry', b?.meta?.changes ?? 0, 'msg_queue', c?.meta?.changes ?? 0);
+    const c = await env.DB.prepare("DELETE FROM msg_queue WHERE status='done' AND created_at < ?").bind(now - 7 * day).run().catch(() => null);
+    const d = await env.DB.prepare("DELETE FROM inbound_receipts WHERE status='done' AND processed_at < ?").bind(now - 7 * day).run().catch(() => null);
+    console.log('retention cleanup fail_logs', a?.meta?.changes ?? 0, 'ai_retry', b?.meta?.changes ?? 0, 'msg_queue_done', c?.meta?.changes ?? 0, 'receipts_done', d?.meta?.changes ?? 0);
     if (env.STATE) await env.STATE.put('cleanup:retention:last', String(now), { expirationTtl: 7 * 24 * 60 * 60 });
   } catch (e: any) { console.log('retention cleanup fail', e && e.message); }
 }
@@ -5262,7 +5729,7 @@ setInterval(()=>{if(tok()&&(!ws||ws.readyState!==1))scheduleLoad(!!cur)},15000);
 if(tok()){load();connectWs()}
 </script></body></html>`;
 export default {
-  async scheduled(event: unknown, env: Env, ctx: ExecutionContextLike) { return ctx.waitUntil((async()=>{ await ensureFeatures(env); await cleanupRetention(env); await processAiRetries(env); await gotJobFollowUp(env); await escalateStale(env); await callFollowUp(env); await drainQueue(env); })()); },
+  async scheduled(event: unknown, env: Env, ctx: ExecutionContextLike) { return ctx.waitUntil((async()=>{ await ensureFeatures(env); await cleanupRetention(env); await drainReceipts(env); await processAiRetries(env); await gotJobFollowUp(env); await escalateStale(env); await callFollowUp(env); await drainQueue(env); })()); },
   async fetch(req: Request, env: Env, ctx: ExecutionContextLike) {
     const url = new URL(req.url);
     if (url.pathname === '/health') { await loadFbRestriction(env);
@@ -5487,7 +5954,20 @@ export default {
       let aiRetry: any[] = [], failLogs: any[] = [];
       try { aiRetry = (await env.DB.prepare('SELECT status,attempts,send_attempts,next_at,created_at FROM ai_retry ORDER BY id DESC LIMIT 20').all()).results || []; } catch {}
       try { failLogs = (await env.DB.prepare('SELECT at,stage,provider,model,status,latency_ms,error FROM fail_logs ORDER BY id DESC LIMIT 30').all()).results || []; } catch {}
-      return Response.json({ ok: true, needs_review: nr.results || [], requests: rq.results || [], providers: pv, matches: mt ? mt.n : 0, ai_retry: aiRetry, fail_logs: failLogs });
+      const queueStats = await receiptStats(env);
+      let telegramWebhook: Row | null = null;
+      if (env.TELEGRAM_BOT_TOKEN) {
+        try { const info: any = await telegramApi(env, 'getWebhookInfo', {});
+          telegramWebhook = info && info.ok ? {
+            url: info.result?.url || null,
+            pending_update_count: info.result?.pending_update_count ?? null,
+            last_error_date: info.result?.last_error_date || null,
+            last_error_message: info.result?.last_error_message ? sanitizeTgError(env, String(info.result.last_error_message)) : null,
+            allowed_updates: info.result?.allowed_updates || null,
+          } : { error: sanitizeTgError(env, String(info?.error || info?.status || 'getWebhookInfo failed')) };
+        } catch (e: any) { telegramWebhook = { error: sanitizeTgError(env, String(e && e.message || e)) }; }
+      }
+      return Response.json({ ok: true, needs_review: nr.results || [], requests: rq.results || [], providers: pv, matches: mt ? mt.n : 0, ai_retry: aiRetry, fail_logs: failLogs, queue: queueStats, telegram_webhook: telegramWebhook });
     }
     if (url.pathname === '/admin/reprocess-latest' && req.method === 'POST') {
       const auth = req.headers.get('authorization') || ''; const authed = !!env.SYNC_TOKEN && timingSafeEqual(auth, 'Bearer ' + env.SYNC_TOKEN);
@@ -5530,7 +6010,7 @@ export default {
       const hook: any = await telegramApi(env, 'setWebhook', {
         url: 'https://kacher-seba.fadehost.app/telegram-webhook',
         secret_token: env.TELEGRAM_WEBHOOK_SECRET,
-        allowed_updates: ['message', 'callback_query'],
+        allowed_updates: ['message', 'edited_message', 'callback_query'],
         drop_pending_updates: false,
       });
       const info: any = await telegramApi(env, 'getWebhookInfo', {});
@@ -5548,9 +6028,17 @@ export default {
       const secret = req.headers.get('x-telegram-bot-api-secret-token') || '';
       if (!timingSafeEqual(secret, env.TELEGRAM_WEBHOOK_SECRET)) return new Response('Forbidden', { status: 403 });
       let body; try { body = await req.json(); } catch { return new Response('Bad JSON', { status: 400 }); }
-      ctx.waitUntil(handleTelegramUpdate(env, body).catch(async (e: any) => {
-        await failLog(env, 'tg_webhook', { error: sanitizeTgError(env, e.message) }).catch(() => {});
-      }));
+      const updateId = Number(body?.update_id);
+      if (!Number.isFinite(updateId)) return Response.json({ ok: false, error: 'update_id missing' }, { status: 400 });
+      let receipt: Row;
+      try { receipt = await storeReceipt(env, 'telegram', 'tgupd:' + updateId, body); }
+      catch (e: any) {
+        // Not stored = NOT acknowledged: Telegram retries on non-200.
+        console.log('RECEIPT_STORE_FAIL telegram ' + sanitizeTgError(env, String(e && e.message || e)));
+        return Response.json({ ok: false, error: 'receipt_store_failed' }, { status: 503 });
+      }
+      if (receipt.status === 'pending')
+        ctx.waitUntil(processReceipt(env, Number(receipt.id)).catch(() => {}));
       return Response.json({ ok: true });
     }
     if (url.pathname === '/about') return new Response(ABOUT, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
@@ -5582,30 +6070,27 @@ export default {
         return new Response('EVENT_RECEIVED', { status: 200 });
       }
       if (body.object === 'page') {
-        for (const entry of body.entry || []) {
-          for (const event of entry.messaging || []) {
-            const psid = event.sender && event.sender.id;
-            if (!psid || psid === entry.id) continue;
-            if (event.message && event.message.is_echo) continue;
-            const mid = event.message && event.message.mid;
-            if (mid && env.STATE) {
-              const seenKey = 'mid:' + mid;
-              if (await env.STATE.get(seenKey)) continue;
-              await env.STATE.put(seenKey, '1', { expirationTtl: 86400 });
+        // Durable receipt for EVERY actionable event BEFORE ack.
+        // If any receipt cannot be stored, return 503 so Meta retries
+        // the whole delivery; already-stored events dedupe by receipt.
+        try {
+          for (const entry of body.entry || []) {
+            for (const event of entry.messaging || []) {
+              const psid = event.sender && event.sender.id;
+              if (!psid || String(psid) === String(entry.id)) continue;
+              if (event.message && event.message.is_echo) continue;
+              const actionable = !!(event.message || event.postback || event.referral);
+              if (!actionable) continue;
+              const eventId = await messengerEventId(String(entry.id || ''), event);
+              const receipt = await storeReceipt(env, 'messenger', eventId,
+                { entry_id: String(entry.id || ''), event_id: eventId, event });
+              if (receipt.status === 'pending')
+                ctx.waitUntil(processReceipt(env, Number(receipt.id)).catch(() => {}));
             }
-            if (event.message && typeof event.message.text === 'string' && event.message.text.trim()) ctx.waitUntil(enqueueText(env, psid, event.message.text, mid));
-            else if (event.message && event.message.quick_reply && (event.message.quick_reply.payload || event.message.quick_reply.title)) ctx.waitUntil(enqueueText(env, psid, parseJobButton(String(event.message.quick_reply.payload || '')) ? event.message.quick_reply.payload : (event.message.quick_reply.title || event.message.quick_reply.payload), mid));
-            else if (event.message) {
-              // Photo/CV/audio/sticker/like/attachment without text: reply
-              // asking for written info; never insert from photo (Ira).
-              const atts = event.message.attachments || [];
-              const kind = event.message.sticker_id ? 'sticker'
-                : atts.length ? String(atts[0].type || 'attachment') : 'like';
-              ctx.waitUntil(enqueueNonText(env, psid, kind, mid));
-            }
-            else if (event.postback && (event.postback.title || event.postback.payload)) ctx.waitUntil(enqueueText(env, psid, ((event.postback.referral && event.postback.referral.ref) === 'DELETE_DATA') ? 'আমার তথ্য মুছে দিন' : (event.postback.title || event.postback.payload), mid));
-            else if (event.referral && event.referral.ref === 'DELETE_DATA') ctx.waitUntil(enqueueText(env, psid, 'আমার তথ্য মুছে দিন', mid));
           }
+        } catch (e: any) {
+          console.log('RECEIPT_STORE_FAIL messenger ' + String(e && e.message || e).slice(0, 200));
+          return new Response('receipt_store_failed', { status: 503 });
         }
         return new Response('EVENT_RECEIVED', { status: 200 });
       }
